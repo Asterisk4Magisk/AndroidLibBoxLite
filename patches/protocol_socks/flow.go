@@ -79,9 +79,9 @@ func (i *flowInbound) metadata(h flowmeta.Header) adapter.InboundContext {
 	m := adapter.InboundContext{
 		Inbound:           i.Tag(),
 		InboundType:       i.Type(),
-		Source:            M.SocksaddrFromNet(h.Addr(true)),
-		Destination:       M.SocksaddrFromNet(h.Addr(false)),
-		OriginDestination: M.SocksaddrFromNet(h.Addr(false)),
+		Source:            M.SocksaddrFromNetIP(h.Source),
+		Destination:       M.SocksaddrFromNetIP(h.Destination),
+		OriginDestination: M.SocksaddrFromNetIP(h.Destination),
 	}
 	if h.UID != flowmeta.UnknownUID {
 		m.ProcessInfo = &adapter.ConnectionOwner{UserId: int32(h.UID)}
@@ -108,7 +108,7 @@ func (i *flowInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 	if err != nil {
 		return
 	}
-	i.nat.NewPacket([][]byte{buffer.Bytes()[n:]}, M.SocksaddrFromNet(h.Addr(true)), M.SocksaddrFromNet(h.Addr(false)), flowPacketInfo{h, source})
+	i.nat.NewPacket([][]byte{buffer.Bytes()[n:]}, M.SocksaddrFromNetIP(h.Source), M.SocksaddrFromNetIP(h.Destination), flowPacketInfo{h, source})
 }
 
 func (i *flowInbound) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr) {
@@ -133,15 +133,26 @@ type flowPacketWriter struct {
 	info flowPacketInfo
 }
 
+func (w *flowPacketWriter) FrontHeadroom() int { return flowmeta.MaxHeader }
+
+// Keep the default UDP payload capacity separate from the bridge header.
+func (w *flowPacketWriter) WriterMTU() int { return buf.UDPBufferSize }
+
 func (w *flowPacketWriter) WritePacket(buffer *buf.Buffer, source M.Socksaddr) error {
-	defer buffer.Release()
-	output := buf.NewSize(flowmeta.MaxHeader + buffer.Len())
-	n, err := w.info.header.Reverse(source.AddrPort()).MarshalTo(output.Extend(flowmeta.MaxHeader), w.i.token)
+	var header [flowmeta.MaxHeader]byte
+	n, err := w.info.header.Reverse(source.AddrPort()).MarshalTo(header[:], w.i.token)
 	if err != nil {
-		output.Release()
+		buffer.Release()
 		return err
 	}
-	output.Truncate(n)
+	writer := w.i.listener.PacketWriter()
+	if buffer.Start() >= n {
+		copy(buffer.ExtendHeader(n), header[:n])
+		return writer.WritePacket(buffer, w.info.relay)
+	}
+	output := buf.NewSize(n + buffer.Len())
+	_, _ = output.Write(header[:n])
 	_, _ = output.Write(buffer.Bytes())
-	return w.i.listener.PacketWriter().WritePacket(output, w.info.relay)
+	buffer.Release()
+	return writer.WritePacket(output, w.info.relay)
 }

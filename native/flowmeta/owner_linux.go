@@ -14,21 +14,49 @@ import (
 	"errors"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
 
-var socketQueries [4]struct {
+type socketQuery struct {
 	sync.Mutex
 	query C.struct_flow_owner_query
+}
+
+const udpQueriesPerFamily = 4
+
+var tcpQueries [2]socketQuery
+var udpQueries [2]struct {
+	next  atomic.Uint32
+	slots [udpQueriesPerFamily]socketQuery
+}
+
+func lockSocketQuery(udp bool, family int) *socketQuery {
+	if !udp {
+		query := &tcpQueries[family]
+		query.Lock()
+		return query
+	}
+	group := &udpQueries[family]
+	first := group.next.Add(1) % udpQueriesPerFamily
+	for offset := uint32(0); offset < udpQueriesPerFamily; offset++ {
+		query := &group.slots[(first+offset)%udpQueriesPerFamily]
+		if query.TryLock() {
+			return query
+		}
+	}
+	query := &group.slots[first]
+	query.Lock()
+	return query
 }
 
 // FindSocket queries the captured tuple, never the bridge's socket. Queries
 // share descriptors and buffers; attribution is only cached by the flow owner.
 func FindSocket(network string, source, destination netip.AddrPort) (uid, inode uint32, err error) {
-	udp, index := C.int(0), 0
+	udp, family := C.int(0), 0
 	if network == "udp" {
-		udp, index = 1, 2
+		udp = 1
 	} else if network != "tcp" {
 		return 0, 0, syscall.EPROTONOSUPPORT
 	}
@@ -36,10 +64,9 @@ func FindSocket(network string, source, destination netip.AddrPort) (uid, inode 
 		return 0, 0, syscall.EINVAL
 	}
 	if !source.Addr().Unmap().Is4() {
-		index++
+		family = 1
 	}
-	q := &socketQueries[index]
-	q.Lock()
+	q := lockSocketQuery(udp != 0, family)
 	defer q.Unlock()
 	src := source.Addr().As16()
 	var dst [16]byte
