@@ -141,10 +141,12 @@ def build(args, work):
     prepare_sources(repo, source)
     build_system_dns_helper(repo, stage, source / 'common/androidcli/systemdns/helper.dex', env)
     mobile = run(['go', 'list', '-m', '-f', '{{.Version}}', 'github.com/sagernet/gomobile'], repo, env)
-    # Build in upstream's module so its fork-specific dependency replacements survive.
+    dns = run(['go', 'list', '-m', '-f', '{{.Version}}', 'github.com/miekg/dns'], repo, env)
+    # Keep upstream's replacements and use the local pins for gomobile and DNS.
     run(['go', 'mod', 'edit', '-go=' + run(['go', 'list', '-m', '-f', '{{.GoVersion}}'], repo, env),
-         '-require=github.com/sagernet/gomobile@' + mobile], source, env)
-    run(['go', 'mod', 'download', 'github.com/sagernet/gomobile'], source, env)
+         '-require=github.com/sagernet/gomobile@' + mobile,
+         '-require=github.com/miekg/dns@' + dns], source, env)
+    run(['go', 'mod', 'download', 'github.com/sagernet/gomobile', 'github.com/miekg/dns'], source, env)
     prepare_probe_cache(repo, source, env)
     ldflags = (f'-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version={version[1:]} '
                + (source / 'release/LDFLAGS').read_text().strip())

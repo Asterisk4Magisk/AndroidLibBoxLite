@@ -305,7 +305,8 @@ func newRemoteDialer(ctx context.Context, options option.RemoteDNSServerOptions,
             yield path, 'tls.NewDialer(dialer, tlsConfig)', 'tls.NewDialer(dialerInstance, tlsConfig)'
         anchor = 't.multiplexer = newQueryMultiplexer(queryMultiplexerOptions{'
         yield path, anchor, anchor + '\n\t\ttraceDNSEgress: dialer.TracesDNSEgress(dialerInstance),'
-    yield mux, '\treadEpoch   atomic.Uint64', '\treadEpoch   atomic.Uint64\n\tdnsEventEgress dnsevents.Egress'
+    yield (mux, 'type multiplexConn struct {\n\tnet.Conn\n',
+           'type multiplexConn struct {\n\tnet.Conn\n\tdnsEventEgress dnsevents.Egress\n')
     yield mux, '\tretryCtx    context.Context', '\tretryCtx    context.Context\n\tdnsEvent *dnsevents.Observation'
     for fn in (
         'exchangeSingle(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error))',
