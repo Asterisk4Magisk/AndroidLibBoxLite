@@ -6,33 +6,33 @@ package socks
 import (
 	"context"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/androidcli/flowmeta"
+	"github.com/sagernet/sing-box/common/androidcli/udpnat"
 	"github.com/sagernet/sing-box/common/listener"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/udpnat2"
 )
+
+const maxUDPDatagram = 65535
 
 type flowInbound struct {
 	inbound.Adapter
-	ctx      context.Context
-	router   adapter.Router
-	logger   log.ContextLogger
-	listener *listener.Listener
-	nat      *udpnat.Service
-	token    string
-}
-
-type flowPacketInfo struct {
-	header flowmeta.Header
-	relay  M.Socksaddr
+	ctx       context.Context
+	router    adapter.Router
+	logger    log.ContextLogger
+	listener  *listener.Listener
+	nat       *udpnat.Service
+	token     string
+	natExpiry chan struct{}
 }
 
 func newFlowInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SocksInboundOptions, token string) (adapter.Inbound, error) {
@@ -40,13 +40,19 @@ func newFlowInbound(ctx context.Context, router adapter.Router, logger log.Conte
 		return nil, flowmeta.ErrHeader
 	}
 	i := &flowInbound{
-		Adapter: inbound.NewAdapter("socks", tag),
-		ctx:     ctx,
-		router:  router,
-		logger:  logger,
-		token:   token,
+		Adapter:   inbound.NewAdapter("socks", tag),
+		ctx:       ctx,
+		router:    router,
+		logger:    logger,
+		token:     token,
+		natExpiry: make(chan struct{}, 1),
 	}
-	i.nat = udpnat.New(i, i.prepare, time.Minute, false)
+	udpTimeout := time.Duration(options.UDPTimeout)
+	if udpTimeout == 0 {
+		udpTimeout = C.UDPTimeout
+	}
+	i.nat = udpnat.New(i, i.prepare, udpTimeout, false)
+	i.nat.SetExpiryChanged(i.signalUDPExpiry)
 	i.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,
@@ -65,17 +71,67 @@ func (i *flowInbound) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 	if err := i.listener.Start(); err != nil {
 		return err
 	}
-	scope.Add(i.listener.Close)
 	scope.Add(func() error {
+		err := i.listener.Close()
+		i.listener.WaitUDPInput()
 		i.nat.Purge()
-		return nil
+		return err
 	})
+	go i.expireUDP(scope.Context())
 	return nil
 }
 
-func (i *flowInbound) InterfaceUpdated(context.Context) { i.nat.Purge() }
+func (i *flowInbound) expireUDP(ctx context.Context) {
+	var timer *time.Timer
+	var wake <-chan time.Time
+	var scheduled time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-i.natExpiry:
+		case <-wake:
+			wake = nil
+			scheduled = time.Time{}
+			i.nat.PurgeExpired()
+		}
+		next := i.nat.NextExpiration()
+		if next.Equal(scheduled) {
+			continue
+		}
+		scheduled = next
+		if next.IsZero() {
+			timer.Stop()
+			wake = nil
+		} else {
+			if timer == nil {
+				timer = time.NewTimer(time.Until(next))
+			} else {
+				timer.Reset(time.Until(next))
+			}
+			wake = timer.C
+		}
+	}
+}
 
-func (i *flowInbound) metadata(h flowmeta.Header) adapter.InboundContext {
+func (i *flowInbound) signalUDPExpiry() {
+	select {
+	case i.natExpiry <- struct{}{}:
+	default:
+	}
+}
+
+func (i *flowInbound) InterfaceUpdated(context.Context) {
+	i.nat.Purge()
+	i.signalUDPExpiry()
+}
+
+func (i *flowInbound) metadata(ctx context.Context, h flowmeta.Header) adapter.InboundContext {
 	m := adapter.InboundContext{
 		Inbound:           i.Tag(),
 		InboundType:       i.Type(),
@@ -85,6 +141,11 @@ func (i *flowInbound) metadata(h flowmeta.Header) adapter.InboundContext {
 	}
 	if h.UID != flowmeta.UnknownUID {
 		m.ProcessInfo = &adapter.ConnectionOwner{UserId: int32(h.UID)}
+		if r, ok := i.router.(interface {
+			FlowProcessResolver(context.Context, flowmeta.Header, *adapter.ConnectionOwner) func() *adapter.ConnectionOwner
+		}); ok {
+			m.ProcessInfoResolver = r.FlowProcessResolver(ctx, h, m.ProcessInfo)
+		}
 	}
 	return m
 }
@@ -100,59 +161,96 @@ func (i *flowInbound) NewConnection(ctx context.Context, conn net.Conn, _ adapte
 	if h.UID == 0 || h.UID == flowmeta.UnknownUID {
 		ctx = flowmeta.ContextWithHeader(ctx, h)
 	}
-	i.router.RouteConnectionEx(ctx, conn, i.metadata(h), onClose)
+	i.router.RouteConnectionEx(ctx, conn, i.metadata(ctx, h), onClose)
 }
 
 func (i *flowInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
-	h, n, err := flowmeta.Parse(buffer.Bytes(), i.token, true)
+	i.newPacket(buffer, source, false)
+}
+
+func (*flowInbound) PacketBufferSize() int { return maxUDPDatagram }
+
+func (i *flowInbound) newPacket(buffer *buf.Buffer, source M.Socksaddr, owned bool) {
+	header, headerSize, err := flowmeta.Parse(buffer.Bytes(), i.token, true)
 	if err != nil {
+		if owned {
+			buffer.Release()
+		}
 		return
 	}
-	i.nat.NewPacket([][]byte{buffer.Bytes()[n:]}, M.SocksaddrFromNetIP(h.Source), M.SocksaddrFromNetIP(h.Destination), flowPacketInfo{h, source})
+	key := udpnat.AssociationKey{Source: header.Source, Relay: source.AddrPort(), UID: header.UID}
+	// For small payloads, size the queued buffer to the datagram instead of
+	// transferring the full-size listener receive buffer.
+	if owned && buffer.Len() > buffer.Cap()/2 {
+		buffer.Advance(headerSize)
+		i.nat.NewOwnedPacket(key, header.Destination, buffer)
+		return
+	}
+	i.nat.NewPacket(key, header.Destination, buffer.Bytes()[headerSize:])
+	if owned {
+		buffer.Release()
+	}
 }
 
 func (i *flowInbound) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr) {
-	for n, b := range buffers {
-		i.NewPacket(b, sources[n])
-		b.Release()
+	if len(buffers) != len(sources) {
+		buf.ReleaseMulti(buffers)
+		return
+	}
+	for index, buffer := range buffers {
+		i.newPacket(buffer, sources[index], true)
 	}
 }
 
-func (i *flowInbound) prepare(source, destination M.Socksaddr, data any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
-	info := data.(flowPacketInfo)
-	return true, flowmeta.ContextWithHeader(log.ContextWithNewID(i.ctx), info.header), &flowPacketWriter{i, info}, nil
+func (i *flowInbound) prepare(key udpnat.AssociationKey, destination netip.AddrPort) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+	header := flowmeta.Header{Source: key.Source, Destination: destination, UDP: true, UID: key.UID}
+	ctx := flowmeta.ContextWithHeader(log.ContextWithNewID(i.ctx), header)
+	return true, ctx, &flowPacketWriter{inbound: i, header: header, relay: M.SocksaddrFromNetIP(key.Relay)}, nil
 }
 
 func (i *flowInbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h, _ := flowmeta.HeaderFromContext(ctx)
-	i.router.RoutePacketConnectionEx(ctx, conn, i.metadata(h), onClose)
+	i.router.RoutePacketConnectionEx(ctx, conn, i.metadata(ctx, h), onClose)
 }
 
 type flowPacketWriter struct {
-	i    *flowInbound
-	info flowPacketInfo
+	inbound *flowInbound
+	header  flowmeta.Header
+	relay   M.Socksaddr
 }
 
 func (w *flowPacketWriter) FrontHeadroom() int { return flowmeta.MaxHeader }
 
-// Keep the default UDP payload capacity separate from the bridge header.
-func (w *flowPacketWriter) WriterMTU() int { return buf.UDPBufferSize }
+func (w *flowPacketWriter) WriterMTU() int { return maxUDPDatagram }
 
 func (w *flowPacketWriter) WritePacket(buffer *buf.Buffer, source M.Socksaddr) error {
+	if !source.IsIP() || source.Addr.Unmap().Is6() != w.header.Source.Addr().Unmap().Is6() {
+		buffer.Release()
+		return nil
+	}
 	var header [flowmeta.MaxHeader]byte
-	n, err := w.info.header.Reverse(source.AddrPort()).MarshalTo(header[:], w.i.token)
+	n, err := w.header.Reverse(source.AddrPort()).MarshalTo(header[:], w.inbound.token)
 	if err != nil {
 		buffer.Release()
 		return err
 	}
-	writer := w.i.listener.PacketWriter()
+	// The outer UDP datagram includes the flow header and uses the relay's IP family.
+	maxFrame := 65527 // IPv6 payload length minus the UDP header.
+	if w.relay.Addr.Unmap().Is4() {
+		maxFrame = 65507 // IPv4 total length also includes the IP header.
+	}
+	if n+buffer.Len() > maxFrame {
+		buffer.Release()
+		return nil
+	}
+	writer := w.inbound.listener.PacketWriter()
 	if buffer.Start() >= n {
 		copy(buffer.ExtendHeader(n), header[:n])
-		return writer.WritePacket(buffer, w.info.relay)
+		return writer.WritePacket(buffer, w.relay)
 	}
 	output := buf.NewSize(n + buffer.Len())
 	_, _ = output.Write(header[:n])
 	_, _ = output.Write(buffer.Bytes())
 	buffer.Release()
-	return writer.WritePacket(output, w.info.relay)
+	return writer.WritePacket(output, w.relay)
 }

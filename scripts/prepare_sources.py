@@ -14,6 +14,7 @@ ENVIRONMENT = 'github.com/sagernet/sing-box/common/androidcli'
 # reF1nd/sing-box itself.
 INJECTED_FILES = (
     ('patches/process/flow_owner.go', 'common/process/asterisk_flow_owner.go'),
+    ('patches/route/flow_owner.go', 'route/asterisk_flow_owner.go'),
     ('patches/protocol_socks/flow.go', 'protocol/socks/asterisk_flow.go'),
     ('patches/daemon/proxy_ip_probe.go', 'daemon/proxy_ip_probe.go'),
     ('patches/daemon/dns_events.go', 'daemon/dns_events.go'),
@@ -427,12 +428,6 @@ PATCHES = (
         'func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SocksInboundOptions) (adapter.Inbound, error) {\n'
         '\tfor _, user := range options.Users {\n\t\tif user.Username == "__asterisk_flow_v1" {\n\t\t\treturn newFlowInbound(ctx, router, logger, tag, options, user.Password)\n\t\t}\n\t}\n',
     ),
-    (
-        'route/process_cache.go',
-        'func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext) {\n',
-        'func (r *Router) searchProcessInfo(ctx context.Context, metadata *adapter.InboundContext) {\n'
-        '\tif metadata.ProcessInfo != nil && r.network != nil {\n\t\tprocess.CompleteFlowOwner(metadata.ProcessInfo, r.network.PackageManager())\n\t}\n',
-    ),
     *proxy_ip_patches(),
     *dns_event_patches(),
     (
@@ -514,6 +509,54 @@ def patch_sources(core):
         text = path.read_text(encoding='utf-8')
         path.write_text(replace_once(text, old, new), encoding='utf-8')
     patch_dns_packet_handlers(core)
+    patch_bridge_listener(core)
+
+
+def patch_bridge_listener(core):
+    path = core / 'common/listener/listener_udp.go'
+    text = path.read_text(encoding='utf-8')
+    text = replace_once(text, 'func (l *Listener) loopUDPIn() {\n\tdefer close(l.packetOutboundClosed)', '''// WaitUDPInput waits for an already started UDP listener's input loop to exit.
+func (l *Listener) WaitUDPInput() { <-l.packetOutboundClosed }
+
+func (l *Listener) loopUDPIn() {
+	defer close(l.packetOutboundClosed)
+	packetSize := buf.UDPBufferSize
+	if handler, ok := l.packetHandler.(interface{ PacketBufferSize() int }); ok {
+		packetSize = handler.PacketBufferSize()
+	}''')
+    text = replace_once(text, 'l.loopUDPInBatch(batchHandler, readWaiter)', 'l.loopUDPInBatch(batchHandler, readWaiter, packetSize)')
+    text = replace_once(text, '''	var buffer *buf.Buffer
+	if !l.threadUnsafePacketWriter {
+		buffer = buf.NewPacket()''', '''	var buffer *buf.Buffer
+	if !l.threadUnsafePacketWriter {
+		buffer = buf.NewSize(packetSize)''')
+    text = replace_once(text, '''	} else {
+		for {
+			if l.threadUnsafePacketWriter {
+				buffer = buf.NewPacket()
+			} else {
+				buffer.Reset()
+			}
+			n, addr, err := l.udpConn.ReadFromUDPAddrPort''', '''	} else {
+		for {
+			if l.threadUnsafePacketWriter {
+				buffer = buf.NewSize(packetSize)
+			} else {
+				buffer.Reset()
+			}
+			n, addr, err := l.udpConn.ReadFromUDPAddrPort''')
+    text = replace_once(text, '''func (l *Listener) loopUDPInBatch(handler adapter.PacketBatchHandler, readWaiter N.PacketBatchReadWaiter) {
+	readWaitOptions := N.ReadWaitOptions{
+		BatchSize: sBufio.DefaultPacketReadBatchSize,
+	}
+	readWaiter.InitializeReadWaiter(readWaitOptions)''', '''func (l *Listener) loopUDPInBatch(handler adapter.PacketBatchHandler, readWaiter N.PacketBatchReadWaiter, packetSize int) {
+	readWaitOptions := N.ReadWaitOptions{BatchSize: sBufio.DefaultPacketReadBatchSize}
+	if packetSize > buf.UDPBufferSize {
+		readWaitOptions.MTU = packetSize
+		readWaitOptions.BatchSize = max(1, readWaitOptions.BatchSize * buf.UDPBufferSize / packetSize)
+	}
+	readWaiter.InitializeReadWaiter(readWaitOptions)''')
+    path.write_text(text, encoding='utf-8')
 
 
 def replace_once(text, old, new):
@@ -596,5 +639,140 @@ def prepare_probe_cache(repo, core, env):
     if accessor.exists():
         raise ValueError(f'Upstream now owns {accessor}')
     shutil.copyfile(repo / 'patches/freelru/peek_read_only.go', accessor)
+    shutil.copyfile(repo / 'patches/freelru/refresh_live.go', package / 'asterisk_refresh_live.go')
+    prepare_bridge_udp_nat(repo, staged, core)
+    patch_udp_io(staged)
     subprocess.run(['go', 'mod', 'edit', f'-replace={module}={staged.resolve()}'],
                    cwd=core, env=env, check=True)
+
+
+def prepare_bridge_udp_nat(repo, staged, core):
+    # Keep bridge queue and lifetime semantics local to the authenticated inbound.
+    package = core / 'common/androidcli/udpnat'
+    shutil.copytree(staged / 'common/udpnat2', package, copy_function=shutil.copyfile)
+    package.chmod(package.stat().st_mode | stat.S_IWUSR)
+    shutil.copyfile(repo / 'patches/udpnat2/packets.go', package / 'packets.go')
+    service = package / 'service.go'
+    text = service.read_text(encoding='utf-8')
+    for unused in ('github.com/sagernet/sing/common/buf', 'github.com/sagernet/sing/common/pipe'):
+        text = replace_once(text, f'\n\t"{unused}"', '')
+    text = replace_once(text, '\n\tM "github.com/sagernet/sing/common/metadata"', '')
+    text = text.replace('netip.AddrPort', 'AssociationKey')
+    text = replace_once(text, 'type Service struct {', 'type Service struct {\n\texpiryChanged func()')
+    text = replace_once(text, 'type PrepareFunc func(source M.Socksaddr, destination M.Socksaddr, userData any)',
+                        'type PrepareFunc func(AssociationKey, netip.AddrPort)')
+    begin = text.index('func (s *Service) NewPacket(')
+    end = text.index('func (s *Service) Purge()', begin)
+    service.write_text(text[:begin] + text[end:], encoding='utf-8')
+
+    conn = package / 'conn.go'
+    text = conn.read_text(encoding='utf-8')
+    text = replace_once(text, '\n\t"net/netip"', '')
+    text = replace_once(text, 'cache           *freelru.Cache[netip.AddrPort, *natConn]',
+                        'cache           *freelru.Cache[AssociationKey, *natConn]\n\tkey             AssociationKey\n\texpiryChanged   func()')
+    text = replace_once(text, 'w.conn.cache.GetAndRefresh(w.conn.localAddr.AddrPort())', 'w.conn.refresh()')
+    text = replace_once(text, 'c.cache.GetAndRefresh(c.localAddr.AddrPort())', 'c.refresh()')
+    text = replace_once(text, 'c.cache.PeekWithLifetime(c.localAddr.AddrPort())', 'c.cache.PeekWithLifetime(c.key)')
+    text = replace_once(text, '\treturn c.cache.UpdateLifetime(c.localAddr.AddrPort(), c, timeout)', '''	if !c.cache.UpdateLifetime(c.key, c, timeout) {
+		return false
+	}
+	if c.expiryChanged != nil {
+		c.expiryChanged()
+	}
+	return true''')
+    begin = text.index('func (c *natConn) ReadPacket(')
+    end = text.index('func (c *natConn) WritePacket(', begin)
+    text = text[:begin] + '''func (c *natConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	packet, err := c.nextPacket(true)
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	_, err = buffer.ReadOnceFrom(packet.Buffer)
+	destination := packet.Destination
+	releasePacket(packet)
+	return destination, err
+}
+
+''' + text[end:]
+    begin = text.index('func (c *natConn) WaitReadPacket(')
+    end = text.index('func (c *natConn) Timeout(', begin)
+    text = text[:begin] + (repo / 'patches/udpnat2/queue.go.inc').read_text(encoding='utf-8') + '\n' + text[end:]
+    text = replace_once(text, '''		close(c.doneChan)
+		common.Close(c.handler)''', '''		c.handlerAccess.Lock()
+		close(c.doneChan)
+		for len(c.packetChan) != 0 {
+			select {
+			case packet := <-c.packetChan:
+				releasePacket(packet)
+			default:
+			}
+		}
+		handler := c.handler
+		c.handler = nil
+		c.handlerAccess.Unlock()
+		common.Close(handler)''')
+    conn.write_text(text, encoding='utf-8')
+
+    conn_test = package / 'conn_test.go'
+    text = conn_test.read_text(encoding='utf-8')
+    text = replace_once(text, '\n\t"net/netip"', '')
+    text = replace_once(text, 'freelru.New[netip.AddrPort, *natConn](1, maphash.NewHasher[netip.AddrPort]()',
+                        'freelru.New[AssociationKey, *natConn](1, maphash.NewHasher[AssociationKey]()')
+    conn_test.write_text(text, encoding='utf-8')
+
+
+def patch_udp_io(staged):
+    sockaddr = staged / 'common/metadata/addr_linux.go'
+    text = sockaddr.read_text(encoding='utf-8')
+    text = replace_once(text, '"encoding/binary"', '"encoding/binary"\n\t"net"\n\t"strconv"')
+    text = replace_once(text, '''		sa.Addr = addrPort.Addr().As16()
+''', '''		sa.Addr = addrPort.Addr().As16()
+		if zone := addrPort.Addr().Zone(); zone != "" {
+			if index, err := strconv.ParseUint(zone, 10, 32); err == nil {
+				sa.Scope_id = uint32(index)
+			} else if iface, err := net.InterfaceByName(zone); err == nil {
+				sa.Scope_id = uint32(iface.Index)
+			}
+		}
+''')
+    sockaddr.write_text(text, encoding='utf-8')
+
+    sockaddr = staged / 'common/metadata/addr_unix.go'
+    text = sockaddr.read_text(encoding='utf-8')
+    text = replace_once(text, '"net/netip"', '"net"\n\t"net/netip"\n\t"strconv"')
+    text = replace_once(text, 'func AddrPortFromSockaddr(', '''func ipv6AddressWithScope(addr [16]byte, index uint32) netip.Addr {
+	ip := netip.AddrFrom16(addr)
+	if index == 0 {
+		return ip
+	}
+	if iface, err := net.InterfaceByIndex(int(index)); err == nil {
+		return ip.WithZone(iface.Name)
+	}
+	return ip.WithZone(strconv.FormatUint(uint64(index), 10))
+}
+
+func AddrPortFromSockaddr(''')
+    text = replace_once(text, 'netip.AddrFrom16(addr.Addr), uint16(addr.Port)',
+                        'ipv6AddressWithScope(addr.Addr, addr.ZoneId), uint16(addr.Port)')
+    text = replace_once(text, 'netip.AddrFrom16(sa6.Addr), port',
+                        'ipv6AddressWithScope(sa6.Addr, sa6.Scope_id), port')
+    sockaddr.write_text(text, encoding='utf-8')
+
+    reader = staged / 'common/bufio/copy_direct_posix.go'
+    text = reader.read_text(encoding='utf-8')
+    text = replace_once(text, '\n\t"net/netip"', '')
+    text = replace_once(text, '''		switch fromAddr := from.(type) {
+		case *unix.SockaddrInet4:
+			w.readFrom = M.SocksaddrFrom(netip.AddrFrom4(fromAddr.Addr), uint16(fromAddr.Port))
+		case *unix.SockaddrInet6:
+			w.readFrom = M.SocksaddrFrom(netip.AddrFrom16(fromAddr.Addr), uint16(fromAddr.Port)).Unwrap()
+		}''', '\t\tw.readFrom = M.SocksaddrFromNetIP(M.AddrPortFromSockaddr(from)).Unwrap()')
+    reader.write_text(text, encoding='utf-8')
+
+    # A packet boundary survives conversion to a connected stream reader.
+    # Honor the packet writer's advertised MTU when it exceeds the stream buffer.
+    waiter = staged / 'common/bufio/bind_wait.go'
+    text = waiter.read_text(encoding='utf-8')
+    begin = 'func (w *unbindPacketReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {'
+    text = replace_once(text, begin, begin + '\n\tif options.MTU > buf.BufferSize {\n\t\toptions.IncreaseBuffer = true\n\t}')
+    waiter.write_text(text, encoding='utf-8')
