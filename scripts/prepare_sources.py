@@ -465,7 +465,8 @@ PATCHES = (
     ),
     # Start the observer and the plugins only for a running service, after the
     # run loop's signal handler exists so helper or plugin loss always shuts
-    # down gracefully.
+    # down gracefully. The observer is skipped when no query can reach the
+    # local transport; its dex and process are only worth it then.
     (
         'cmd/sing-box/cmd_run.go',
         '\t"github.com/sagernet/sing-box/adapter"\n',
@@ -480,7 +481,9 @@ PATCHES = (
         '\tfor {\n',
         '\tsignal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)\n'
         '\tdefer signal.Stop(osSignals)\n'
-        '\tdefer androidsystemdns.StartService(".")()\n'
+        '\tif androidsystemdns.UsesLocalDNS(options) {\n'
+        '\t\tdefer androidsystemdns.StartService(".")()\n'
+        '\t}\n'
         '\tdefer androidpluginpool.StartService(configPaths)()\n'
         '\tfor {\n',
     ),

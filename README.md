@@ -66,6 +66,8 @@ An event’s answer list is limited to 64 records or 8 KiB of uncompressed DNS r
 
 Android has no `/etc/resolv.conf`, so upstream's `local` DNS server falls back to `127.0.0.1:53`. A running standalone CLI (`run`) with effective UID 0 therefore starts its own Java network observer; JNI and other CLI commands (`version`, `check`, `format`, ...) do not. The observer uses ConnectivityManager / LinkProperties to supply physical-network DNS addresses, and the `local` transport queries them from the core's own sockets. Android's resolver is never asked to perform the lookup, so ROOT routing that exempts the core by owner also covers these queries.
 
+The observer only starts when a query can reach the local transport. A configuration that references only explicit remote servers (through `final`, the outbound domain resolver, DNS or route rules, and per-dialer `domain_resolver` fields) skips the helper process and its dex entirely. An empty `dns.servers` list or an empty `dns.final`, or a `local` server referenced anywhere, still starts it; an unreferenced `local` server does not.
+
 The build compiles `native/systemdns/java` with javac and SDK D8, then embeds the single dex in `libbox.so`. At startup the core verifies and reuses `<working-directory>/system-dns-helper.dex`, or atomically replaces it from the embedded bytes. The file is root-owned, mode 0400, and retained at exit with any ART cache.
 
 An anonymous socketpair carries version 1 address snapshots directly to the core as fd 0 and fd 3; no named socket is created. Helper failure, including loss of the connectivity service when system_server restarts, clears DNS and shuts the core down gracefully with status 70. JNI continues to use the platform's `LocalDNSTransport`.
