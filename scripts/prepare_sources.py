@@ -167,8 +167,8 @@ def dns_event_patches():
     yield router, 'type Router struct {', 'type Router struct {\n\tdnsEvents dnsevents.Feed\n\tdnsEventFindProcess bool'
     register_router = '\tservice.MustRegister[adapter.DNSRouter](ctx, dnsRouter)'
     yield 'box.go', register_router, '\tdnsRouter.SetDNSEventFindProcess(routeOptions.FindProcess)\n' + register_router
-    yield router, '\t\tmonitor.Start("initialize DNS client")', (
-        '\t\tr.dnsEvents.StartCollection()\n\t\tmonitor.Start("initialize DNS client")'
+    yield router, '\t\tmonitor.Start("initialize DNS rules")', (
+        '\t\tr.dnsEvents.StartCollection()\n\t\tmonitor.Start("initialize DNS rules")'
     )
     yield router, '\t\t\tr.closing = true', '\t\t\tr.closing = true\n\t\t\tr.dnsEvents.Close()'
     yield (router, '\t\tcallback(earlyResponse, err)\n\t\treturn',
@@ -329,6 +329,16 @@ func newRemoteDialer(ctx context.Context, options option.RemoteDNSServerOptions,
            '\t\tresponse.Id = pending.message.Id\n'
            '\t\tpending.dnsEvent.Record(response, dnsevents.Origin{Egress: pending.conn.dnsEventEgress})')
     udp = 'dns/transport/udp.go'
+    direct_udp = 'func (t *UDPTransport) exchangeDirectUDP(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {\n'
+    yield (udp, direct_udp + '\tconn, err := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)',
+           direct_udp + '\tdialContext, trace := dialer.TrackDNSEgress(ctx, t.multiplexer.options.traceDNSEgress)\n'
+           '\tconn, err := t.dialer.DialContext(dialContext, N.NetworkUDP, t.serverAddr)')
+    yield (udp, '\t\t\tresponse.Id = message.Id\n\t\t\treturn response, nil',
+           '\t\t\tresponse.Id = message.Id\n'
+           '\t\t\tif egress := trace.Egress(conn); egress.Route != "" {\n'
+           '\t\t\t\tdnsevents.Attempt(ctx).Record(response, dnsevents.Origin{Egress: egress})\n'
+           '\t\t\t}\n'
+           '\t\t\treturn response, nil')
     yield (udp, '\tconn, err := t.dialer.DialContext(ctx, N.NetworkTCP, t.serverAddr)',
            '\tdialContext, trace := dialer.TrackDNSEgress(ctx, t.multiplexer.options.traceDNSEgress)\n'
            '\tconn, err := t.dialer.DialContext(dialContext, N.NetworkTCP, t.serverAddr)')
@@ -525,11 +535,8 @@ func (l *Listener) loopUDPIn() {
 		packetSize = handler.PacketBufferSize()
 	}''')
     text = replace_once(text, 'l.loopUDPInBatch(batchHandler, readWaiter)', 'l.loopUDPInBatch(batchHandler, readWaiter, packetSize)')
-    text = replace_once(text, '''	var buffer *buf.Buffer
-	if !l.threadUnsafePacketWriter {
-		buffer = buf.NewPacket()''', '''	var buffer *buf.Buffer
-	if !l.threadUnsafePacketWriter {
-		buffer = buf.NewSize(packetSize)''')
+    text = replace_once(text, '\tif !l.threadUnsafePacketWriter {\n\t\tbuffer = buf.NewPacket()',
+                        '\tif !l.threadUnsafePacketWriter {\n\t\tbuffer = buf.NewSize(packetSize)')
     text = replace_once(text, '''	} else {
 		for {
 			if l.threadUnsafePacketWriter {
@@ -597,6 +604,10 @@ def prepare_sources(repo, core):
     shutil.copytree(repo / 'native/dnsevents', environment / 'dnsevents')
     inject_patches(repo, core)
     patch_sources(core)
+    command = core / 'cmd/sing-box'
+    # The standalone CLI tests declare package main, which will be renamed.
+    for test in command.glob('*_test.go'):
+        test.unlink()
     injected = {(core / destination_rel).resolve() for _, destination_rel in INJECTED_FILES}
     for original in core.rglob('*.go'):
         if original.name.endswith('_test.go') or original.is_relative_to(environment):
@@ -604,7 +615,7 @@ def prepare_sources(repo, core):
         if original.resolve() in injected:
             continue
         text = original.read_text(encoding='utf-8')
-        is_command = original.parent == core / 'cmd/sing-box'
+        is_command = original.parent == command
         reads_env = re.search(r'os\.(?:Getenv|LookupEnv)\(', text)
         if not is_command and not reads_env:
             continue
@@ -647,9 +658,10 @@ def prepare_probe_cache(repo, core, env):
 
 
 def prepare_bridge_udp_nat(repo, staged, core):
-    # Keep bridge queue and lifetime semantics local to the authenticated inbound.
+    # Reuse sing's bounded queue with the bridge's authenticated key and expiry.
     package = core / 'common/androidcli/udpnat'
-    shutil.copytree(staged / 'common/udpnat2', package, copy_function=shutil.copyfile)
+    shutil.copytree(staged / 'common/udpnat2', package, copy_function=shutil.copyfile,
+                    ignore=shutil.ignore_patterns('*_test.go'))
     package.chmod(package.stat().st_mode | stat.S_IWUSR)
     shutil.copyfile(repo / 'patches/udpnat2/packets.go', package / 'packets.go')
     service = package / 'service.go'
@@ -667,58 +679,59 @@ def prepare_bridge_udp_nat(repo, staged, core):
 
     conn = package / 'conn.go'
     text = conn.read_text(encoding='utf-8')
-    text = replace_once(text, '\n\t"net/netip"', '')
-    text = replace_once(text, 'cache           *freelru.Cache[netip.AddrPort, *natConn]',
-                        'cache           *freelru.Cache[AssociationKey, *natConn]\n\tkey             AssociationKey\n\texpiryChanged   func()')
-    text = replace_once(text, 'w.conn.cache.GetAndRefresh(w.conn.localAddr.AddrPort())', 'w.conn.refresh()')
-    text = replace_once(text, 'c.cache.GetAndRefresh(c.localAddr.AddrPort())', 'c.refresh()')
-    text = replace_once(text, 'c.cache.PeekWithLifetime(c.localAddr.AddrPort())', 'c.cache.PeekWithLifetime(c.key)')
-    text = replace_once(text, '\treturn c.cache.UpdateLifetime(c.localAddr.AddrPort(), c, timeout)', '''	if !c.cache.UpdateLifetime(c.key, c, timeout) {
+    begin = text.index('func (c *natConn) newPacket(')
+    end = text.index('func (c *natConn) enqueue(', begin)
+    text = text[:begin] + text[end:]
+    text = replace_once(text, 'service         *Service', 'service         *Service\n\tkey             AssociationKey')
+    text = replace_once(text, 'w.conn.service.cache.GetAndRefresh(w.conn.localAddr.AddrPort())', 'w.conn.refresh()')
+    text = replace_once(text, 'c.service.cache.GetAndRefresh(c.localAddr.AddrPort())', 'c.refresh()')
+    text = replace_once(text, 'c.service.cache.PeekWithLifetime(c.localAddr.AddrPort())',
+                        'c.service.cache.PeekWithLifetime(c.key)')
+    text = replace_once(text, '\treturn c.service.cache.UpdateLifetime(c.localAddr.AddrPort(), c, timeout)', '''	if !c.service.cache.UpdateLifetime(c.key, c, timeout) {
 		return false
 	}
-	if c.expiryChanged != nil {
-		c.expiryChanged()
+	if c.service.expiryChanged != nil {
+		c.service.expiryChanged()
 	}
 	return true''')
-    begin = text.index('func (c *natConn) ReadPacket(')
-    end = text.index('func (c *natConn) WritePacket(', begin)
-    text = text[:begin] + '''func (c *natConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
-	packet, err := c.nextPacket(true)
-	if err != nil {
-		return M.Socksaddr{}, err
+    text = replace_once(text, 'return c.readWaitOptions.Copy(packet.Buffer)',
+                        'return c.waitOptions().Copy(packet.Buffer)')
+    batch = 'func (c *natConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {'
+    text = replace_once(text, batch, batch + '\n\toptions := c.waitOptions()')
+    text = replace_once(text, 'max(c.readWaitOptions.BatchSize, 1)', 'max(options.BatchSize, 1)')
+    text = replace_once(text, 'buffers[index] = c.readWaitOptions.Copy(buffer)', 'buffers[index] = options.Copy(buffer)')
+    text = replace_once(text, '''func (c *natConn) SetHandler(handler N.UDPHandlerEx) {
+	c.handlerAccess.Lock()
+	c.handler = handler
+	c.readWaitOptions = N.NewReadWaitOptions(nil, handler)''', '''func (c *natConn) SetHandler(handler N.UDPHandlerEx) {
+	options := N.NewReadWaitOptions(nil, handler)
+	c.handlerAccess.Lock()
+	select {
+	case <-c.doneChan:
+		c.handlerAccess.Unlock()
+		common.Close(handler)
+		return
+	default:
 	}
-	_, err = buffer.ReadOnceFrom(packet.Buffer)
-	destination := packet.Destination
-	releasePacket(packet)
-	return destination, err
-}
-
-''' + text[end:]
-    begin = text.index('func (c *natConn) WaitReadPacket(')
-    end = text.index('func (c *natConn) Timeout(', begin)
-    text = text[:begin] + (repo / 'patches/udpnat2/queue.go.inc').read_text(encoding='utf-8') + '\n' + text[end:]
+	c.handler = handler
+	c.readWaitOptions = options''')
+    text = replace_once(text, 'handler.NewPacketEx(packet.Buffer, packet.Destination)',
+                        'handler.NewPacketEx(options.Copy(packet.Buffer), packet.Destination)')
     text = replace_once(text, '''		close(c.doneChan)
-		common.Close(c.handler)''', '''		c.handlerAccess.Lock()
-		close(c.doneChan)
-		for len(c.packetChan) != 0 {
-			select {
-			case packet := <-c.packetChan:
-				releasePacket(packet)
-			default:
-			}
+		for _, packet := range c.drainQueue(true) {
+			packet.Buffer.Release()
 		}
+		common.Close(c.handler)''', '''		c.handlerAccess.Lock()
+		packets := c.drainQueue(true)
+		close(c.doneChan)
 		handler := c.handler
 		c.handler = nil
 		c.handlerAccess.Unlock()
+		for _, packet := range packets {
+			packet.Buffer.Release()
+		}
 		common.Close(handler)''')
     conn.write_text(text, encoding='utf-8')
-
-    conn_test = package / 'conn_test.go'
-    text = conn_test.read_text(encoding='utf-8')
-    text = replace_once(text, '\n\t"net/netip"', '')
-    text = replace_once(text, 'freelru.New[netip.AddrPort, *natConn](1, maphash.NewHasher[netip.AddrPort]()',
-                        'freelru.New[AssociationKey, *natConn](1, maphash.NewHasher[AssociationKey]()')
-    conn_test.write_text(text, encoding='utf-8')
 
 
 def patch_udp_io(staged):

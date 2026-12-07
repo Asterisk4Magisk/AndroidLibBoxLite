@@ -37,14 +37,13 @@ func (s *Service) deliverPacket(key AssociationKey, destination netip.AddrPort, 
 		}
 		source := M.SocksaddrFromNetIP(key.Source)
 		conn := &natConn{
-			cache:         s.cache,
-			key:           key,
-			expiryChanged: s.expiryChanged,
-			writer:        writer,
-			localAddr:     source,
-			packetChan:    make(chan *N.PacketBuffer, 64),
-			doneChan:      make(chan struct{}),
-			readDeadline:  pipe.MakeDeadline(),
+			service:      s,
+			key:          key,
+			writer:       writer,
+			localAddr:    source,
+			queueSignal:  make(chan struct{}, 1),
+			doneChan:     make(chan struct{}),
+			readDeadline: pipe.MakeDeadline(),
 		}
 		go s.handler.NewPacketConnectionEx(ctx, conn, source, M.SocksaddrFromNetIP(destination), onClose)
 		return conn, true
@@ -56,7 +55,19 @@ func (s *Service) deliverPacket(key AssociationKey, destination netip.AddrPort, 
 	if !existing && s.expiryChanged != nil {
 		s.expiryChanged()
 	}
-	options := conn.waitOptions()
+	conn.deliver(buffer, payload, M.SocksaddrFromNetIP(destination))
+}
+
+func (c *natConn) deliver(buffer *buf.Buffer, payload []byte, destination M.Socksaddr) {
+	c.handlerAccess.RLock()
+	select {
+	case <-c.doneChan:
+		c.handlerAccess.RUnlock()
+		buffer.Release()
+		return
+	default:
+	}
+	options := c.readWaitOptions
 	if buffer == nil {
 		buffer = options.NewBufferSize(len(payload))
 		_, _ = buffer.Write(payload)
@@ -64,7 +75,24 @@ func (s *Service) deliverPacket(key AssociationKey, destination netip.AddrPort, 
 	} else {
 		buffer = options.Copy(buffer)
 	}
-	conn.deliver(buffer, M.SocksaddrFromNetIP(destination))
+	handler := c.handler
+	if handler == nil {
+		c.enqueue(buffer, destination)
+	}
+	c.handlerAccess.RUnlock()
+	if handler != nil {
+		handler.NewPacketEx(buffer, destination)
+	}
+}
+
+func (c *natConn) waitOptions() N.ReadWaitOptions {
+	c.handlerAccess.RLock()
+	defer c.handlerAccess.RUnlock()
+	return c.readWaitOptions
+}
+
+func (c *natConn) refresh() {
+	c.service.cache.RefreshLiveValue(c.key, c)
 }
 
 // SetExpiryChanged installs the timer notification before the listener starts.
