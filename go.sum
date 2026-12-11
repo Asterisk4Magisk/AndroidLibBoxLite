@@ -1,7 +1,7 @@
 github.com/miekg/dns v1.1.74 h1:L8cDl5Wp6b/17P0GWzWj1kikjJZ1iGhoqSwcxpM1Vok=
 github.com/miekg/dns v1.1.74/go.mod h1:ZUqmJcMPWPy+rZbk6jrZnjjQKlVG6rWqurbnm1tD50w=
-github.com/reF1nd/sing-box v1.15.0-alpha.17-reF1nd h1:j6+s2zxsJH4+ymREXUL3RdjVZSJOtY9Yrydlagz7GNI=
-github.com/reF1nd/sing-box v1.15.0-alpha.17-reF1nd/go.mod h1:qEmZmcbdW6BxyZ/EZgeqqLiDeYxSRGFzjaWPwuUWliQ=
+github.com/reF1nd/sing-box v1.15.0-alpha.18-reF1nd h1:6JpVLwVf5liXV7JawHeKL4kW3NNkHSk0ndhVNNhym7E=
+github.com/reF1nd/sing-box v1.15.0-alpha.18-reF1nd/go.mod h1:P7RPFDz6MAuN9Gf3qFlbG1S+lKRdwosaiY1POedIyQE=
 github.com/sagernet/gomobile v0.1.13 h1:foTOGKJetah9VwaJl1XJx5TswIAVg8NfYmHOhrOc95I=
 github.com/sagernet/gomobile v0.1.13/go.mod h1:A8l3FlHi2D/+mfcd4HHvk5DGFPW/ShFb9jHP5VmSiDY=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=

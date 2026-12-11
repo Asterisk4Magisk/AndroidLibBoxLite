@@ -506,7 +506,7 @@ def patch_sources(core):
     path = core / 'common/process/searcher_linux.go'
     text = path.read_text(encoding='utf-8')
     start = text.index('func (s *linuxSearcher) resolveSocketByNetlink(')
-    end = text.index('\nfunc buildProcessPaths(', start)
+    end = text.index('\n}\n', start) + len('\n}\n')
     text = text[:start] + '''func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.AddrPort, destination netip.AddrPort) (inode, uid uint32, err error) {
     return resolveFlowSocket(network, source, destination)
 }

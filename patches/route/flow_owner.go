@@ -32,7 +32,7 @@ func (r *Router) FlowProcessResolver(ctx context.Context, h flowmeta.Header, own
 		if h.UDP {
 			network = N.NetworkUDP
 		}
-		full, err := r.findProcessInfoCachedMode(ctx, network, h.Source, h.Destination, process.LookupFull)
+		full, err := r.findProcessInfoCached(ctx, network, h.Source, h.Destination, process.FindLevelPath)
 		if err != nil || full == nil || full.UserId != owner.UserId {
 			return owner
 		}
