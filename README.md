@@ -25,7 +25,7 @@ On Windows, use `python` instead of `python3`. Build tags are maintained locally
 
 Tailscale remains enabled with the same 11 `ts_omit_*` tags as the previous libbox build. These exclusions now apply to both JNI and CLI, including Tailscale SSH, Taildrop, and Drive. They do not disable the separate SSH outbound.
 
-The 22 build tags retain QUIC, DHCP DNS, WireGuard, uTLS, Tailscale, OpenVPN, OpenConnect, Naive outbound, and eBPF, together with `badlinkname`, `tfogo_checklinkname0`, and the 11 Tailscale exclusions. The build omits `with_gvisor`, ACME, Clash HTTP API, CCM, OCM, Cloudflare Tunnel, and USB/IP. The upstream Command API and API service remain available. No deprecated TUN stack parameter is introduced. Custom configurations requiring omitted components are unsupported.
+The 22 build tags retain QUIC, DHCP DNS, WireGuard, uTLS, Tailscale, OpenVPN, OpenConnect, Naive outbound, and eBPF, together with `badlinkname`, `tfogo_checklinkname0`, and the 11 Tailscale exclusions. The build omits `with_gvisor`, ACME, Clash HTTP API, CCM, OCM, Cloudflare Tunnel, USB/IP, and IKEv2 (`with_ikev2`). The upstream Command API and API service remain available. No deprecated TUN stack parameter is introduced. Custom configurations requiring omitted components are unsupported.
 
 ## CLI
 
