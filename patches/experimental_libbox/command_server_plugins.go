@@ -1,7 +1,7 @@
 // Copyright 2026, AsteriskBOX contributors
 // SPDX-License-Identifier: GPL-3.0
 //
-// gomobile-facing plugin support: StartOrReloadServiceWithPlugins starts the
+// Android plugin support: StartOrReloadServiceWithPlugins starts the
 // service together with the plugin processes described by an envelope (see
 // common/androidcli/pluginpool).
 //
@@ -14,9 +14,12 @@ package libbox
 import (
 	"sync"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/androidcli/pluginpool"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 var (
@@ -27,7 +30,7 @@ var (
 // StartOrReloadServiceWithPlugins applies the envelope before starting or
 // reloading the service: plugins whose spec is unchanged keep running, and an
 // empty envelope behaves exactly like StartOrReloadService.
-func (s *CommandServer) StartOrReloadServiceWithPlugins(configContent string, options *OverrideOptions, pluginOptionsJSON string) error {
+func (s *CommandServer) StartOrReloadServiceWithPlugins(configContent string, options OverrideOptions, pluginOptionsJSON string) error {
 	pluginOptions, err := pluginpool.Parse(pluginOptionsJSON)
 	if err != nil {
 		return err
@@ -74,18 +77,19 @@ func (s *CommandServer) pluginFailed(host *pluginpool.Host, err error) {
 	pluginHostAccess.Lock()
 	current := pluginHosts[s] == host
 	pluginHostAccess.Unlock()
-	if current && s.handler != nil {
-		_ = s.handler.ServiceStop()
+	if current {
+		_, _ = s.managedService.StopService(s.ctx, &emptypb.Empty{})
 	}
 }
 
 // protectPluginSocket uses the hook the core uses for its own sockets
 // (VpnService.protect on Android).
 func (s *CommandServer) protectPluginSocket(fd int) error {
-	if s.platformInterface == nil {
+	platform := service.FromContext[adapter.PlatformInterface](s.ctx)
+	if platform == nil {
 		return E.New("missing platform interface")
 	}
-	return s.platformInterface.AutoDetectInterfaceControl(int32(fd))
+	return platform.AutoDetectInterfaceControl(fd)
 }
 
 type pluginLogger struct{}

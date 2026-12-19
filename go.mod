@@ -4,7 +4,6 @@ go 1.27
 
 require (
 	github.com/miekg/dns v1.1.74
-	github.com/sagernet/gomobile v0.1.13
 	github.com/sagernet/sing-box v1.15.0-beta.2-reF1nd
 )
 

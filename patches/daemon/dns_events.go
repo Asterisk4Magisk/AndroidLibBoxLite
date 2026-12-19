@@ -23,16 +23,11 @@ import (
 
 type dnsEventsServer struct {
 	UnimplementedDnsEventsServiceServer
-	service        *StartedService
-	tokenDirectory string
-}
-
-func RegisterDNSEvents(server grpc.ServiceRegistrar, service *StartedService, tokenDirectory string) {
-	RegisterDnsEventsServiceServer(server, &dnsEventsServer{service: service, tokenDirectory: tokenDirectory})
+	localExtension
 }
 
 func (s *dnsEventsServer) GetDnsEventsVersion(ctx context.Context, _ *emptypb.Empty) (*wrapperspb.UInt32Value, error) {
-	if err := authenticateLocalExtension(ctx, s.tokenDirectory); err != nil {
+	if err := s.authenticate(ctx); err != nil {
 		return nil, err
 	}
 	return wrapperspb.UInt32(dnsevents.Version), nil
@@ -40,15 +35,12 @@ func (s *dnsEventsServer) GetDnsEventsVersion(ctx context.Context, _ *emptypb.Em
 
 func (s *dnsEventsServer) SubscribeDnsEvents(_ *emptypb.Empty, stream grpc.ServerStreamingServer[wrapperspb.StringValue]) error {
 	ctx := stream.Context()
-	if err := authenticateLocalExtension(ctx, s.tokenDirectory); err != nil {
+	if err := s.authenticate(ctx); err != nil {
 		return err
 	}
-	s.service.serviceAccess.RLock()
-	instance := s.service.instance
-	running := s.service.serviceStatus.Status == ServiceStatus_STARTED
-	s.service.serviceAccess.RUnlock()
-	if !running || instance == nil || instance.ctx.Err() != nil {
-		return status.Error(codes.FailedPrecondition, "service is not started")
+	instance, err := s.runningInstance()
+	if err != nil {
+		return err
 	}
 	router := service.FromContext[adapter.DNSRouter](instance.ctx)
 	provider, ok := router.(dnsevents.FeedProvider)

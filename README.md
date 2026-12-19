@@ -1,6 +1,6 @@
 # AndroidLibBoxLite
 
-Android `libbox.aar` built from [reF1nd/sing-box](https://github.com/reF1nd/sing-box), with gomobile Java bindings and a CLI sharing one Go native library.
+Android `libbox.aar` built from [reF1nd/sing-box](https://github.com/reF1nd/sing-box), with upstream sing-ffi Kotlin bindings and a CLI sharing one Go native library.
 
 ## Contents
 
@@ -9,11 +9,11 @@ Each Android ABI (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`) contains:
 - `libbox.so`: sing-box, the Go runtime, JNI bindings, and the CLI entry point.
 - `libsing-box.so`: a small executable launcher that loads the sibling `libbox.so`.
 
-The Java package remains `io.nekohasekai.libbox`. The upstream libbox API and SagerNet gomobile binding are retained. `libbox-sources.jar` contains the generated Java sources.
+The package remains `io.nekohasekai.libbox`. The build uses the core's `experimental/libbox/ffi.json` and the version of sing-ffi pinned by that core. `libbox-sources.jar` contains the exact `Libbox.kt` compiled into the AAR.
 
 ## Build
 
-Install Go (version in `go.mod`), Python 3.10+, JDK 21+, Android SDK (platform 37.0 and Build Tools 37.0.0), and NDK. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, and `JAVA_HOME`.
+Install Go (version in `go.mod`), Python 3.10+, JDK 21+, the Kotlin compiler distribution (CI uses 2.4.10), Android SDK (platform 37.0 and Build Tools 37.0.0), and NDK. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, `JAVA_HOME` and `KOTLIN_HOME`. Put `java` and `kotlinc` on `PATH`. The compiler distribution must include `lib/kotlinx-coroutines-core-jvm.jar`.
 
 ```sh
 python3 scripts/build_shared.py
@@ -21,11 +21,11 @@ python3 scripts/build_shared.py
 python3 scripts/build_shared.py --arch arm64 --work-dir work --output libbox.aar
 ```
 
-On Windows, use `python` instead of `python3`. Build tags are maintained locally in `build_tags.txt`. Core updates do not change this list. Shared linker flags follow the pinned upstream `release/LDFLAGS`. JNI and CLI use the same tag set. The minimum Android API is 26. Sources are copied to a temporary workspace, preserving upstream dependency replacements. The checkout and Go module cache are not patched. No Gradle project is needed.
+On Windows, use `python` instead of `python3`. Build tags are maintained locally in `build_tags.txt`. Core updates do not change this list. sing-ffi uses the linker flags in the pinned upstream `experimental/libbox/ffi.json` with `VERSION` set to the core version. JNI and CLI use the same tag set. The minimum Android API is 26. Sources are copied to a temporary workspace, preserving upstream dependency replacements. The checkout and Go module cache are not patched. No Gradle project is needed.
 
 Tailscale remains enabled with the same 11 `ts_omit_*` tags as the previous libbox build. These exclusions now apply to both JNI and CLI, including Tailscale SSH, Taildrop, and Drive. They do not disable the separate SSH outbound.
 
-The 22 build tags retain QUIC, DHCP DNS, WireGuard, uTLS, Tailscale, OpenVPN, OpenConnect, Naive outbound, and eBPF, together with `badlinkname`, `tfogo_checklinkname0`, and the 11 Tailscale exclusions. The build omits `with_gvisor`, ACME, Clash HTTP API, CCM, OCM, Cloudflare Tunnel, USB/IP, and IKEv2 (`with_ikev2`). The upstream Command API and API service remain available. No deprecated TUN stack parameter is introduced. Custom configurations requiring omitted components are unsupported.
+The 22 build tags retain QUIC, DHCP DNS, WireGuard, uTLS, Tailscale, OpenVPN, OpenConnect, Naive outbound, and eBPF, together with `badlinkname`, `tfogo_checklinkname0`, and the 11 Tailscale exclusions. The build omits `with_gvisor`, ACME, Clash HTTP API, CCM, OCM, Cloudflare Tunnel, USB/IP, IKEv2 (`with_ikev2`) and SSTP (`with_sstp`). The upstream Command API and API service remain available. No deprecated TUN stack parameter is introduced. Custom configurations requiring omitted components are unsupported.
 
 ## CLI
 
@@ -36,7 +36,7 @@ Execute `libsing-box.so` directly from the application's native library director
 /path/to/nativeLibraryDir/libsing-box.so run -D /path/to/work -c config.json
 ```
 
-The launcher resolves its sibling through `/proc/self/exe`. It does not need copying into the working directory. `ANDROID_BOX_LIBRARY` optionally specifies an absolute path to `libbox.so`; the exported ABI is `AndroidBoxCLI_v1` and is for standalone processes only. JNI callers continue to use the generated Java API. Native extraction must be enabled by the consuming app so both files exist on disk.
+The launcher resolves its sibling through `/proc/self/exe`. It does not need copying into the working directory. `ANDROID_BOX_LIBRARY` optionally specifies an absolute path to `libbox.so`. The exported ABI is `AndroidBoxCLI_v1` and is for standalone processes only. JNI callers use the generated Kotlin API. Native extraction must be enabled by the consuming app so both files exist on disk.
 
 CLI and JNI share the native file, not a running process. The launcher imports the native environment and restores standard output/error before running the upstream command. `GOGC`, `GOMEMLIMIT`, and `GOMAXPROCS` are restored explicitly for the shared Go runtime. Custom standalone CLI support remains the consuming application's responsibility.
 
@@ -52,8 +52,9 @@ when batching is available. Cores with the original DNS API send one live
 event per callback.
 The current core replays up to 1,000 recent events in either stream, oldest first,
 then sends live events. A batch stream sends its last history batch immediately
-and batches live events for up to 100 ms. Close the returned session when
-collection ends. The calls use the usual API credentials and the 64-digit hex
+and batches live events for up to 100 ms. When collection ends, call
+`session.goClose()` and release the handle with `session.close()`.
+The calls use the usual API credentials and the 64-digit hex
 `x-asterisk-probe-token` from `proxy-ip-probe.token` in the command server's
 base directory or the standalone core's working directory. Events include the
 question, result and elapsed time, with source, upstream, route and UID when
@@ -76,7 +77,7 @@ Host tests: `go test ./native/systemdns` (file-cache tests need Linux or Android
 
 Protocols that ship as separate plugin APKs (Mieru, ShadowQUIC, ...) run as supervised child processes of the core and speak SOCKS to it over loopback. The app decides what runs; the core only supervises the processes an envelope describes. The envelope keeps the field names of Husi's plugin pool (`workingDir`, `protectPath`, `verifyPeer`, `plugins[].name/command/environment/files`), so its plugin packages work unchanged.
 
-- JNI: `CommandServer.startOrReloadServiceWithPlugins(config, overrides, envelope)`. An empty envelope behaves like `startOrReloadService`. A reload restarts only plugins whose spec changed; `closeService` and `close` stop them.
+- JNI: `CommandServer.startOrReloadServiceWithPlugins(config, overrides, envelope)`. An empty envelope behaves like `startOrReloadService`. A reload restarts only plugins whose spec changed. Both `closeService()` and `goClose()` stop them.
 - CLI `run`: reads `plugin.json` beside the first `-c` config that has one. The working directory is not searched. A plugin that cannot start or keep running shuts the core down gracefully with status 70.
 - `files` are written mode 0600 into `workingDir` and removed when the plugin stops; `${file:name}` in `command` or `environment` expands to the written path, and an unknown name fails the start. The command must be an absolute path.
 - A plugin that exits within 1 s of its first start fails the service. Later exits restart it with exponential backoff (1–30 s). Stopping sends SIGTERM to the plugin and, after 1 s, SIGKILL to its process group.
@@ -87,7 +88,7 @@ Upstream changes are limited to `closePlugins` calls in `CommandServer.Close`/`C
 
 ## Updates and releases
 
-- `go.mod` pins the reF1nd source tag and SagerNet gomobile version; `go.sum` verifies downloads.
+- `go.mod` pins the reF1nd source tag. The core supplies the sing-ffi tool dependency. Both modules use their respective `go.sum` files for verification.
 - `tidy.yml` checks upstream daily and on demand. It selects the highest semantic version with the `-reF1nd` suffix, including stable and preview tags. Alpha/beta/RC ordering is semantic; stable wins over previews of the same version. Synced original sing-box tags are excluded.
 - An update commits the module pins, creates a matching tag, and explicitly dispatches `main.yml` at that tag. Unpublished tags are retried; versions never move backwards.
 - `main.yml` builds all four ABIs on pushes, pull requests, and manual runs. Without `release_tag` it uploads workflow artifacts. With a matching tag (optionally suffixed `-android.N`), it creates/verifies the tag after a successful build and publishes the AAR and sources. Already published assets are preserved.
@@ -97,6 +98,6 @@ To publish this rewrite against an already released core tag, use a new tag such
 ## Credits and license
 
 - [sing-box / reF1nd](https://github.com/reF1nd/sing-box)
-- [SagerNet/gomobile](https://github.com/SagerNet/gomobile)
+- [SagerNet/sing-ffi](https://github.com/SagerNet/sing-ffi)
 
 Original contributions in this repository are licensed under [LGPL-3.0](LICENSE). Upstream and third-party code retain their respective licenses.

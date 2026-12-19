@@ -13,15 +13,19 @@ ENVIRONMENT = 'github.com/sagernet/sing-box/common/androidcli'
 # AAR gains the custom URL test (urlTestWithOptions) without any change to
 # reF1nd/sing-box itself.
 INJECTED_FILES = (
+    ('native/cli/export.go.txt', 'experimental/libbox/cli_export_android.go'),
     ('patches/process/flow_owner.go', 'common/process/asterisk_flow_owner.go'),
     ('patches/route/flow_owner.go', 'route/asterisk_flow_owner.go'),
     ('patches/protocol_socks/flow.go', 'protocol/socks/asterisk_flow.go'),
+    ('patches/daemon/local_extensions.go', 'daemon/local_extensions.go'),
     ('patches/daemon/proxy_ip_probe.go', 'daemon/proxy_ip_probe.go'),
     ('patches/daemon/dns_events.go', 'daemon/dns_events.go'),
     ('patches/daemon/dns_events.proto', 'daemon/dns_events.proto'),
     ('patches/daemon/dns_events.pb.go', 'daemon/dns_events.pb.go'),
     ('patches/daemon/dns_events_grpc.pb.go', 'daemon/dns_events_grpc.pb.go'),
     ('patches/dns/events.go', 'dns/asterisk_dns_events.go'),
+    ('patches/dns_transport/events.go', 'dns/transport/asterisk_dns_events.go'),
+    ('patches/dns_transport/quic/events.go', 'dns/transport/quic/asterisk_dns_events.go'),
     ('patches/dialer/dns_egress.go', 'common/dialer/asterisk_dns_egress.go'),
     ('patches/experimental_libbox/dns_events.go', 'experimental/libbox/dns_events.go'),
     ('patches/daemon/proxy_ip_probe.proto', 'daemon/proxy_ip_probe.proto'),
@@ -29,25 +33,29 @@ INJECTED_FILES = (
     ('patches/daemon/proxy_ip_probe_grpc.pb.go', 'daemon/proxy_ip_probe_grpc.pb.go'),
     ('patches/experimental_libbox/proxy_ip_probe.go', 'experimental/libbox/proxy_ip_probe.go'),
     ('patches/daemon/url_test_options.go', 'daemon/url_test_options.go'),
-    ('patches/daemon/url_test_http3.go', 'daemon/url_test_http3.go'),
-    ('patches/daemon/url_test_http3_stub.go', 'daemon/url_test_http3_stub.go'),
+    ('patches/urltest/http3.go', 'common/urltest/asterisk_http3.go'),
+    ('patches/urltest/http3_stub.go', 'common/urltest/asterisk_http3_stub.go'),
     ('patches/experimental_libbox/url_test_options.go', 'experimental/libbox/url_test_options.go'),
     ('patches/dns_systemconfig/source_managed.go', 'dns/transport/local/systemconfig/source_managed.go'),
     ('patches/experimental_libbox/command_server_plugins.go', 'experimental/libbox/command_server_plugins.go'),
 )
 
-def proxy_ip_patches():
+
+def local_extension_patches():
     yield (
         'daemon/server.go',
         '\tRegisterStartedServiceServer(server, startedService)',
-        '\tRegisterStartedServiceServer(server, startedService)\n\tRegisterProxyIPProbe(server, startedService, ".")',
+        '\tRegisterStartedServiceServer(server, startedService)\n\tRegisterLocalExtensions(server, startedService, ".")',
     )
     yield (
         'experimental/libbox/command_server.go',
-        '\tdaemon.RegisterStartedServiceServer(s.grpcServer, s.StartedService)',
-        '\tdaemon.RegisterStartedServiceServer(s.grpcServer, s.StartedService)\n'
-        '\tdaemon.RegisterProxyIPProbe(s.grpcServer, s.StartedService, sBasePath)',
+        '\tdaemon.RegisterStartedServiceServer(server.grpcServer, server.StartedService)',
+        '\tdaemon.RegisterStartedServiceServer(server.grpcServer, server.StartedService)\n'
+        '\tdaemon.RegisterLocalExtensions(server.grpcServer, server.StartedService, sBasePath)',
     )
+
+
+def proxy_ip_patches():
     urltest = 'protocol/group/urltest.go'
     balance = 'protocol/group/loadbalance.go'
     selector = 'protocol/group/selector.go'
@@ -66,7 +74,7 @@ def proxy_ip_patches():
                    '\tif !readOnly {\n\t\ts.group.Touch()\n\t}')
     for network in ('network', 'N.NetworkUDP'):
         head = f'outbound := s.group.Unwrap(&metadata, true)\n\tif outbound == nil || !common.Contains(outbound.Network(), {network})'
-        yield (balance, head, head.replace('Unwrap(&metadata, true)', 'dialOutbound(&metadata, readOnly)'))
+        yield (balance, head, head.replace('Unwrap(&metadata, true)', 'Unwrap(&metadata, !readOnly)'))
 
     for path in (urltest, balance):
         for method, args in (
@@ -87,57 +95,62 @@ def proxy_ip_patches():
         head = f'func (h *Outbound) {method}(ctx context.Context, {params}) ({result}, error) {{'
         yield (block, head, head + '\n\tif proxyip.ReadOnly(ctx) {\n\t\treturn nil, proxyip.ErrBlocked\n\t}')
 
-    yield (balance, '\tstrategyFn      strategyFn\n',
-           '\tstrategyFn      strategyFn\n\tprobeStrategy   func(*adapter.InboundContext) adapter.Outbound\n')
-    unwrap = 'func (g *LoadBalanceGroup) Unwrap(metadata *adapter.InboundContext, touch bool) adapter.Outbound {'
-    yield (balance, unwrap,
-           '''func (g *LoadBalanceGroup) dialOutbound(metadata *adapter.InboundContext, readOnly bool) adapter.Outbound {
-	if readOnly {
-		return g.probeStrategy(metadata)
-	}
-	return g.Unwrap(metadata, true)
-}
-
-func (g *LoadBalanceGroup) bindStrategy(pick func(*adapter.InboundContext, bool, outboundMatcher, bool) adapter.Outbound) strategyFn {
-	g.probeStrategy = func(metadata *adapter.InboundContext) adapter.Outbound {
-		return pick(metadata, false, nil, true)
-	}
-	return func(metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
-		return pick(metadata, touch, matcher, false)
-	}
-}
-
-''' + unwrap)
-    strategy_args = 'metadata *adapter.InboundContext, touch bool, matcher outboundMatcher'
-    for first_line in (
-        'idxMutex.Lock()',
-        'outbounds := g.loadOutbounds()\n\t\tkey := hash.Hash(getKey(metadata))',
-        'outbounds := g.loadOutbounds()\n\t\tkey := hash.Hash(getKeyWithSrcAndDst(metadata))',
-    ):
-        anchor = f'\treturn func({strategy_args}) adapter.Outbound {{\n\t\t{first_line}'
-        yield (balance, anchor, anchor.replace('return func(', 'return g.bindStrategy(func(')
-               .replace('matcher outboundMatcher)', 'matcher outboundMatcher, readOnly bool)'))
-    next_fallback = 'func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, metadata *adapter.InboundContext, touch bool, matcher outboundMatcher)'
-    yield (balance, next_fallback, next_fallback.replace('matcher outboundMatcher)', 'matcher outboundMatcher, readOnly bool)'))
-    yield (balance, 'if matcher == nil || touch {\n\t\tg.fallbackIdx.Store(nextIndex)',
-           'if !readOnly && (matcher == nil || touch) {\n\t\tg.fallbackIdx.Store(nextIndex)')
-    for next_strategy in ('strategyConsistentHashing', 'strategyStickySessions'):
-        yield (balance, 'return g.nextFallback(outbounds, metadata, touch, matcher)\n\t}\n}\n\nfunc ' + next_strategy,
-               'return g.nextFallback(outbounds, metadata, touch, matcher, readOnly)\n\t})\n}\n\nfunc ' + next_strategy)
+    # Upstream touch=false already preserves rotation, fallback and sticky
+    # assignments. A plain Unwrap still calls Get on a sticky hit, and Peek
+    # evicts expired entries. Only probes need a strictly read-only lookup.
     yield (balance, 'if matcher == nil {\n\t\t\tcachedTag, has = lruCache.Get(key)',
-           'if readOnly {\n\t\t\tcachedTag, has = lruCache.PeekReadOnly(key)\n'
+           'if !touch && matcher == nil {\n\t\t\tcachedTag, has = lruCache.PeekReadOnly(key)\n'
            '\t\t} else if matcher == nil {\n\t\t\tcachedTag, has = lruCache.Get(key)')
-    yield (balance, 'if matcher != nil {\n\t\t\t\tlruCache.Get(key)',
-           'if !readOnly && matcher != nil {\n\t\t\t\tlruCache.Get(key)')
-    for loop in ('for range attempts {\n\t\t\tproxy := outbounds[selectIndex(key, length)]',
-                 'for _, proxy := range outbounds {'):
-        anchor = (loop + '\n\t\t\tif g.aliveForMetadata(proxy, metadata) {\n'
-                  '\t\t\t\tmatched := matcher == nil || matcher(proxy)\n\t\t\t\tlruCache.Add(key, proxy.Tag())')
-        yield (balance, anchor, anchor.replace('\t\t\t\tlruCache.Add(key, proxy.Tag())',
-               '\t\t\t\tif !readOnly {\n\t\t\t\t\tlruCache.Add(key, proxy.Tag())\n\t\t\t\t}'))
-    yield (balance, '\t\tlruCache.Add(key, fbProxy.Tag())',
-           '\t\tif !readOnly {\n\t\t\tlruCache.Add(key, fbProxy.Tag())\n\t\t}')
-    yield (balance, '\t\treturn fbProxy\n\t}\n}', '\t\treturn fbProxy\n\t})\n}')
+
+
+def url_test_patches():
+    # Share upstream's on-demand activity, multiplex warmup, TLS, HEAD and
+    # unified delay logic. A nil options pointer keeps stock tests unchanged.
+    path = 'common/urltest/urltest.go'
+    args = 'ctx context.Context, link string, detour N.Dialer'
+    head = f'func URLTest({args}) (uint16, error) {{'
+    yield path, head, '''type Options struct {
+	IgnoreHandshakeTime bool
+}
+
+''' + head + '''
+	return URLTestWithOptions(ctx, link, detour, nil)
+}
+
+''' + f'func URLTestWithOptions({args}, options *Options) (uint16, error) {{'
+    for ctx in ('warmContext', 'ctx'):
+        yield path, f'urlTest({ctx}, link, detour)', f'urlTest({ctx}, link, detour, options)'
+    yield path, f'func urlTest({args})', f'func urlTest({args}, options *Options)'
+    anchor = '\thostname := linkURL.Hostname()'
+    yield path, anchor, '''	network := N.NetworkTCP
+	if options != nil && (linkURL.Scheme == "http3" || linkURL.Scheme == "quic") {
+		if !C.WithQUIC {
+			return 0, C.ErrQUICNotIncluded
+		}
+		network = N.NetworkUDP
+		linkURL.Scheme = "https"
+		link = linkURL.String()
+	}
+''' + anchor
+    yield path, 'detour.DialContext(ctx, "tcp",', 'detour.DialContext(ctx, network,'
+    yield path, 'if N.NeedHandshakeForWrite(instance) {', (
+        'if (options == nil || options.IgnoreHandshakeTime) && N.NeedHandshakeForWrite(instance) {')
+    anchor = '\tdefer client.CloseIdleConnections()'
+    yield path, anchor, '''	if options != nil {
+		// The caller's deadline covers the entire test, including warmup.
+		client.Timeout = 0
+		if network == N.NetworkUDP {
+			client.Transport, err = newHTTP3Transport(instance, client.Transport.(*http.Transport).TLSClientConfig)
+			if err != nil {
+				return 0, err
+			}
+			defer common.Close(client.Transport)
+		}
+	}
+''' + anchor
+    yield path, '\tt = uint16(elapsed / time.Millisecond)', (
+        '\tif options != nil {\n\t\telapsed = min(elapsed, 65535*time.Millisecond)\n\t}\n'
+        '\tt = uint16(elapsed / time.Millisecond)')
 
 
 def dns_event_patches():
@@ -153,15 +166,6 @@ def dns_event_patches():
         'protocol/group/selector.go', 'protocol/group/urltest.go', 'protocol/group/loadbalance.go',
     ):
         yield path, 'import (', 'import (\n\t"github.com/sagernet/sing-box/common/dialer"'
-
-    for path, anchor, call in (
-        ('daemon/server.go', 'RegisterProxyIPProbe(server, startedService, ".")',
-         'RegisterDNSEvents(server, startedService, ".")'),
-        ('experimental/libbox/command_server.go',
-         'daemon.RegisterProxyIPProbe(s.grpcServer, s.StartedService, sBasePath)',
-         'daemon.RegisterDNSEvents(s.grpcServer, s.StartedService, sBasePath)'),
-    ):
-        yield path, anchor, anchor + '\n\t' + call
 
     router = 'dns/router.go'
     yield router, 'type Router struct {', 'type Router struct {\n\tdnsEvents dnsevents.Feed\n\tdnsEventFindProcess bool'
@@ -239,13 +243,6 @@ def dns_event_patches():
         '\t\tdependencies:   dependencies,\n\t\treferences:     references,\n'
         '\t\tdnsEventDirect: remoteOptions.Detour == "",\n'
         '\t}\n}\n\nfunc (a *TransportAdapter) DNSEventDirect')
-    for path, receiver in (
-        ('udp.go', 'UDPTransport'), ('tcp.go', 'TCPTransport'), ('tls.go', 'TLSTransport'),
-        ('https.go', 'HTTPSTransport'), ('quic/quic.go', 'Transport'), ('quic/http3.go', 'HTTP3Transport'),
-    ):
-        anchor = f'func (t *{receiver}) Exchange(ctx context.Context,'
-        yield ('dns/transport/' + path, anchor,
-               f'func (t *{receiver}) DNSEventAddress() string {{ return t.serverAddr.String() }}\n\n' + anchor)
 
     # Only DNS transports request egress tracing. Reuse each group's actual
     # connection selection and interrupt lifecycle for those dials.
@@ -270,11 +267,8 @@ func newRemoteDialer(ctx context.Context, options option.RemoteDNSServerOptions,
     for transport in ('udp', 'tcp', 'tls'):
         yield (f'dns/transport/{transport}.go', 'dns.NewRemoteDialer(ctx,',
                'dns.NewRemoteDialerWithDNSEgress(ctx,')
-    selector = 'protocol/group/selector.go'
-    yield (selector, '\tconn, err := s.selected.Load().DialContext(ctx, network, destination)',
-           '\tselected := s.selected.Load()\n\tconn, err := selected.DialContext(ctx, network, destination)')
     for name, receiver, selected in (
-        ('selector', 'Selector', 'selected'), ('urltest', 'URLTest', 'outbound'), ('loadbalance', 'LoadBalance', 'outbound'),
+        ('selector', 'Selector', 's.selected.Load()'), ('urltest', 'URLTest', 'outbound'), ('loadbalance', 'LoadBalance', 'outbound'),
     ):
         path = 'protocol/group/' + name + '.go'
         signature = 'ctx context.Context, network string, destination M.Socksaddr'
@@ -286,26 +280,15 @@ func newRemoteDialer(ctx context.Context, options option.RemoteDNSServerOptions,
                '\treturn s.dialContext(ctx, network, destination, trace)\n}\n\n'
                f'func (s *{receiver}) dialContext({signature}, trace *dialer.DNSEgressTrace) {result} {{')
         anchor = f'\tconn, err := {selected}.DialContext(ctx, network, destination)'
-        yield (path, anchor, '\tvar conn net.Conn\n\tvar err error\n'
-               '\tif trace == nil {\n'
-               f'\t\tconn, err = {selected}.DialContext(ctx, network, destination)\n'
-               '\t} else {\n'
-               f'\t\tconn, err = dialer.DialOutboundWithDNSEgress(ctx, {selected}, network, destination, trace)\n'
-               '\t}')
+        yield (path, anchor,
+               f'\tconn, err := dialer.DialOutboundWithDNSEgress(ctx, {selected}, network, destination, trace)')
 
     mux = 'dns/transport/multiplexer.go'
     yield mux, 'type queryMultiplexerOptions struct {', 'type queryMultiplexerOptions struct {\n\ttraceDNSEgress bool'
-    for transport in ('udp', 'tcp', 'tls'):
+    for transport, param in (('udp', 'dialerInstance'), ('tcp', 'dialer'), ('tls', 'dialer')):
         path = f'dns/transport/{transport}.go'
-        if transport != 'udp':
-            yield (path, 'adapter dns.TransportAdapter, dialer N.Dialer,',
-                   'adapter dns.TransportAdapter, dialerInstance N.Dialer,')
-        if transport == 'tcp':
-            yield path, '\t\tdialer:           dialer,', '\t\tdialer:           dialerInstance,'
-        if transport == 'tls':
-            yield path, 'tls.NewDialer(dialer, tlsConfig)', 'tls.NewDialer(dialerInstance, tlsConfig)'
         anchor = 't.multiplexer = newQueryMultiplexer(queryMultiplexerOptions{'
-        yield path, anchor, anchor + '\n\t\ttraceDNSEgress: dialer.TracesDNSEgress(dialerInstance),'
+        yield path, anchor, anchor + f'\n\t\ttraceDNSEgress: tracesDNSEgress({param}),'
     yield (mux, 'type multiplexConn struct {\n\tnet.Conn\n',
            'type multiplexConn struct {\n\tnet.Conn\n\tdnsEventEgress dnsevents.Egress\n')
     yield mux, '\tretryCtx    context.Context', '\tretryCtx    context.Context\n\tdnsEvent *dnsevents.Observation'
@@ -438,14 +421,16 @@ PATCHES = (
         'func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SocksInboundOptions) (adapter.Inbound, error) {\n'
         '\tfor _, user := range options.Users {\n\t\tif user.Username == "__asterisk_flow_v1" {\n\t\t\treturn newFlowInbound(ctx, router, logger, tag, options, user.Password)\n\t\t}\n\t}\n',
     ),
+    *local_extension_patches(),
     *proxy_ip_patches(),
+    *url_test_patches(),
     *dns_event_patches(),
     (
         'daemon/started_service.go',
         '''\toutboundTag := request.OutboundTag
 \toutbound, isLoaded := boxService.outboundManager.Outbound(outboundTag)''',
         '''\toutboundTag := request.OutboundTag
-\tif urlTestOptionsHandled, urlTestOptionsErr := s.handleURLTestOptions(ctx, request); urlTestOptionsHandled {
+\tif urlTestOptionsHandled, urlTestOptionsErr := handleURLTestOptions(ctx, boxService, request); urlTestOptionsHandled {
 \t\tif urlTestOptionsErr != nil {
 \t\t\treturn nil, urlTestOptionsErr
 \t\t}
@@ -512,12 +497,18 @@ def patch_sources(core):
 }
 ''' + text[end:]
     path.write_text(text, encoding='utf-8')
+    # Replacements within a file may depend on earlier ones.
+    by_file = {}
     for destination_rel, old, new in PATCHES:
+        by_file.setdefault(destination_rel, []).append((old, new))
+    for destination_rel, replacements in by_file.items():
         path = core / destination_rel
         if not path.is_file():
             raise ValueError(f'Missing upstream file for patch: {path}')
         text = path.read_text(encoding='utf-8')
-        path.write_text(replace_once(text, old, new), encoding='utf-8')
+        for old, new in replacements:
+            text = replace_once(text, old, new)
+        path.write_text(text, encoding='utf-8')
     patch_dns_packet_handlers(core)
     patch_bridge_listener(core)
 

@@ -1,7 +1,7 @@
 // Copyright 2026, AsteriskBOX contributors
 // SPDX-License-Identifier: GPL-3.0
 //
-// gomobile-facing wrapper for the daemon's URLTestWithOptions.
+// Kotlin binding for the extended URL test request.
 //
 // Injected by Asterisk4Magisk/AndroidLibBoxLite into the staged sing-box
 // source so the AAR bind output gains CommandClient.urlTestWithOptions
@@ -30,7 +30,7 @@ import (
 // pushes to the UI. Callers are expected to bound concurrency themselves
 // (the delay-test worker pool does), matching husi's per-item awaits.
 //
-// gomobile-bind exposes this as CommandClient.urlTestWithOptions, throwing
+// sing-ffi exposes this as CommandClient.urlTestWithOptions, throwing
 // on failure.
 func (c *CommandClient) URLTestWithOptions(
 	outboundTag string,

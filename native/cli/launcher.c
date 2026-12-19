@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
         strcpy(name + 1, "libbox.so");
         library_path = sibling;
     }
-    /* mobileinit redirects these descriptors asynchronously during Go initialization. */
+    /* AndroidBoxCLI_v1 takes ownership of copies of the original streams. */
     int saved_out = dup(STDOUT_FILENO);
     int saved_err = dup(STDERR_FILENO);
     if (saved_out < 0 || saved_err < 0) {

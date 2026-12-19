@@ -15,38 +15,17 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
 type proxyIpProbeServer struct {
 	UnimplementedProxyIpProbeServiceServer
-	service        *StartedService
-	tokenDirectory string
-}
-
-func RegisterProxyIPProbe(server grpc.ServiceRegistrar, service *StartedService, tokenDirectory string) {
-	RegisterProxyIpProbeServiceServer(server, &proxyIpProbeServer{service: service, tokenDirectory: tokenDirectory})
-}
-
-func authenticateLocalExtension(ctx context.Context, tokenDirectory string) error {
-	remote, ok := peer.FromContext(ctx)
-	if !ok || remote.Addr == nil {
-		return status.Error(codes.PermissionDenied, "missing local peer")
-	}
-	_, unix := remote.Addr.(*net.UnixAddr)
-	tokens := metadata.ValueFromIncomingContext(ctx, proxyip.TokenHeader)
-	if !(unix || proxyip.Loopback(remote.Addr.String())) || len(tokens) != 1 || !proxyip.ValidToken(tokenDirectory, tokens[0]) {
-		return status.Error(codes.PermissionDenied, "invalid probe credentials")
-	}
-	return nil
+	localExtension
 }
 
 func (s *proxyIpProbeServer) ProbeProxyIp(ctx context.Context, request *ProxyIpProbeRequest) (*ProxyIpProbeResponse, error) {
-	if err := authenticateLocalExtension(ctx, s.tokenDirectory); err != nil {
+	if err := s.authenticate(ctx); err != nil {
 		return nil, err
 	}
 
@@ -54,11 +33,9 @@ func (s *proxyIpProbeServer) ProbeProxyIp(ctx context.Context, request *ProxyIpP
 	if !probe.Valid() {
 		return nil, status.Error(codes.InvalidArgument, "a group tag and HTTPS URL are required")
 	}
-	s.service.serviceAccess.RLock()
-	instance := s.service.instance
-	s.service.serviceAccess.RUnlock()
-	if instance == nil || instance.ctx.Err() != nil {
-		return nil, status.Error(codes.FailedPrecondition, "service is not started")
+	instance, err := s.runningInstance()
+	if err != nil {
+		return nil, err
 	}
 	outbound, err := resolveOutbound(instance, probe.OutboundTag)
 	if err != nil {

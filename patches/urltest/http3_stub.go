@@ -6,10 +6,9 @@
 
 //go:build !with_quic
 
-package daemon
+package urltest
 
 import (
-	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
@@ -17,10 +16,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 )
 
-func urlTestContextWithQUICKeepSession(ctx context.Context) context.Context {
-	return ctx
-}
-
-func urlTestNewHTTP3Transport(_ net.Conn, _ *tls.Config) (http.RoundTripper, error) {
+func newHTTP3Transport(_ net.Conn, _ *tls.Config) (http.RoundTripper, error) {
 	return nil, C.ErrQUICNotIncluded
 }

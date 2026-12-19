@@ -1,4 +1,4 @@
-"""Build gomobile bindings plus a CLI sharing one sing-box library (Python 3.10+)."""
+"""Build sing-ffi Kotlin bindings plus a CLI sharing one sing-box library (Python 3.10+)."""
 import argparse
 import json
 import os
@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zipfile
 
-from prepare_sources import prepare_probe_cache, prepare_sources
+from prepare_sources import prepare_probe_cache, prepare_sources, replace_once
 from check_upstream import pinned, MODULE, FORK
 
 ARCHES = {
@@ -67,24 +67,49 @@ def run(command, cwd, env, log=None):
     return result.stdout.strip()
 
 
-def package_aar(baseline, target, artifacts):
-    replacements = {}
-    for abi, (core, launcher) in artifacts.items():
-        replacements[f'jni/{abi}/libbox.so'] = core
-        replacements[f'jni/{abi}/libsing-box.so'] = launcher
+def package_aar(baseline, target, launchers):
     with zipfile.ZipFile(baseline) as original, zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as package:
-        expected = {f'jni/{abi}/libbox.so' for abi in artifacts}
+        expected = {f'jni/{abi}/libbox.so' for abi in launchers}
         actual = {name for name in original.namelist() if name.startswith('jni/') and name.endswith('.so')}
         if actual != expected:
-            raise ValueError(f'Unexpected gomobile native entries: {actual}')
+            raise ValueError(f'Unexpected sing-ffi native entries: {actual}')
         for entry in original.infolist():
-            if entry.filename not in replacements:
-                package.writestr(entry, original.read(entry))
-        for name, path in replacements.items():
-            entry = zipfile.ZipInfo(name)
+            if entry.filename in expected:
+                entry.external_attr = 0o100755 << 16
+            package.writestr(entry, original.read(entry))
+        for abi, path in launchers.items():
+            entry = zipfile.ZipInfo(f'jni/{abi}/libsing-box.so')
             entry.compress_type = zipfile.ZIP_DEFLATED
             entry.external_attr = 0o100755 << 16
             package.writestr(entry, path.read_bytes())
+
+
+def prepare_ffi(source, env):
+    # The Android builder compiles the generated Kotlin in a temporary
+    # directory. Retain the exact compiler input for libbox-sources.jar.
+    module = 'github.com/sagernet/sing-ffi'
+    info = json.loads(run(['go', 'mod', 'download', '-json', module], source, env))
+    staged = source.parent / 'sing-ffi'
+    shutil.copytree(info['Dir'], staged, copy_function=copy_writable)
+    builder = staged / 'internal/android/build.go'
+    text = replace_once(builder.read_text(encoding='utf-8'),
+        'source := filepath.Join(work, name+".kt")',
+        'source := filepath.Join(filepath.Dir(artifact), name+".kt")')
+    if os.name == 'nt':
+        # kotlinc.bat splits unquoted arguments at '=' (both -J-XX and -Xjdk-release).
+        # Call the same compiler directly with the upstream compiler arguments.
+        text = replace_once(text,
+            'compile := exec.CommandContext(ctx, "kotlinc", append(args, "-J-XX:ActiveProcessorCount="+procs, source)...)',
+            '''jar, err := jvm.CoroutinesJar()
+		if err != nil {
+			return err
+		}
+		compiler := filepath.Join(filepath.Dir(jar), "kotlin-compiler.jar")
+		flags := []string{"-XX:ActiveProcessorCount="+procs, "-cp", compiler, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"}
+		compile := exec.CommandContext(ctx, "java", append(append(flags, args...), source)...)''')
+    builder.write_text(text, encoding='utf-8')
+    run(['go', 'mod', 'edit', f'-replace={module}={staged}'], source, env)
+    return info['Version']
 
 
 def build_system_dns_helper(repo, stage, target, env):
@@ -140,62 +165,47 @@ def build(args, work):
         raise ValueError('Invalid build_tags.txt')
     prepare_sources(repo, source)
     build_system_dns_helper(repo, stage, source / 'common/androidcli/systemdns/helper.dex', env)
-    mobile = run(['go', 'list', '-m', '-f', '{{.Version}}', 'github.com/sagernet/gomobile'], repo, env)
     dns = run(['go', 'list', '-m', '-f', '{{.Version}}', 'github.com/miekg/dns'], repo, env)
-    # Keep upstream's replacements and use the local pins for gomobile and DNS.
     run(['go', 'mod', 'edit', '-go=' + run(['go', 'list', '-m', '-f', '{{.GoVersion}}'], repo, env),
-         '-require=github.com/sagernet/gomobile@' + mobile,
          '-require=github.com/miekg/dns@' + dns], source, env)
-    run(['go', 'mod', 'download', 'github.com/sagernet/gomobile', 'github.com/miekg/dns'], source, env)
+    run(['go', 'mod', 'download', 'github.com/miekg/dns'], source, env)
     prepare_probe_cache(repo, source, env)
-    ldflags = (f'-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version={version[1:]} '
-               + (source / 'release/LDFLAGS').read_text().strip())
-    tools = work / 'tools'
-    tools.mkdir(exist_ok=True)
-    env['GOBIN'] = str(tools)
-    env['PATH'] = str(tools) + os.pathsep + env['PATH']
-    env['CGO_LDFLAGS'] = '-Wl,-z,max-page-size=16384'
+    ffi = prepare_ffi(source, env)
+    # Keep the upstream Android generator, Kotlin API, JNI runtime and R8 rules.
+    # The C entry point belongs to the same library, outside the Kotlin API.
+    manifest = source / 'experimental/libbox/ffi.json'
+    config = json.loads(manifest.read_text(encoding='utf-8'))
+    config['exclude'].append('AndroidBoxCLI_v1')
+    config['build']['tags'] = tags.split(',')
+    android, = [p for p in config['platforms'] if p.get('id') == 'android-main']
+    android.update(min_sdk=args.api, targets=args.arch, ndk_version='', output=(stage / 'baseline.aar').as_posix())
+    manifest.write_text(json.dumps(config, indent=2), encoding='utf-8')
     # Cronet's exact archive name is rejected by Go 1.27.4's cgo flag filter.
     env['CGO_LDFLAGS_ALLOW'] = r'-l:libcronet\.a'
-    for name in ('gomobile', 'gobind'):
-        run(['go', 'install', f'github.com/sagernet/gomobile/cmd/{name}@{mobile}'], source, env)
-    baseline = stage / 'baseline.aar'
-    output = run([tools / ('gomobile' + suffix), 'bind', '-work', '-target',
-        ','.join('android/' + arch for arch in args.arch), '-androidapi', str(args.api),
-        '-javapkg=io.nekohasekai', '-libname=box', '-tags=' + tags, '-trimpath',
-        '-buildvcs=false', '-ldflags=' + ldflags, '-o', baseline, './experimental/libbox'], source, env, work / 'gomobile.log')
-    matches = re.findall(r'^WORK=(.+)$', output, re.MULTILINE)
-    if not matches:
-        raise ValueError('gomobile did not report its work directory')
-    generated = pathlib.Path(matches[-1].strip())
-    jni = stage / 'jni'
-    artifacts = {}
+    run(['go', 'tool', 'sing-ffi', 'build', manifest, '--platform', 'android-main', '--set', f'VERSION={version[1:]}'],
+        source, env, work / 'sing-ffi.log')
+    launchers = {}
     for arch in args.arch:
         abi, triple = ARCHES[arch]
-        output = jni / abi
-        output.mkdir(parents=True, exist_ok=True)
-        target = f'--target={triple}{args.api}'
-        goenv = dict(env, GOOS='android', GOARCH=arch, GOARM='7', CGO_ENABLED='1',
-                     CC=f'"{clang}" {target}', CGO_LDFLAGS='-Wl,-z,max-page-size=16384')
-        bound = source / 'build' / arch / 'shared'
-        shutil.copytree(generated / 'src/gobind', bound)
-        shutil.copyfile(repo / 'native/cli/export.go.txt', bound / 'cli_export.go')
-        run(['go', 'build', '-mod=mod', '-trimpath', '-buildvcs=false',
-             '-tags=' + tags, '-ldflags=' + ldflags, '-buildmode=c-shared',
-             '-o', output / 'libbox.so', '.'], bound, goenv, work / (abi + '.log'))
-        common = [clang, target, '-O2', '-fPIC', '-Wl,-z,max-page-size=16384', '-Wl,--build-id=none', '-Wl,-s']
-        run(common + ['-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
-            '-o', output / 'libsing-box.so', repo / 'native/cli/launcher.c', '-ldl'], repo, env)
-        artifacts[abi] = (output / 'libbox.so', output / 'libsing-box.so')
+        output = stage / abi
+        output.mkdir()
+        launcher = output / 'libsing-box.so'
+        run([clang, f'--target={triple}{args.api}', '-O2', '-fPIC', '-Wl,-z,max-page-size=16384',
+             '-Wl,--build-id=none', '-Wl,-s', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+             '-o', launcher, repo / 'native/cli/launcher.c', '-ldl'], repo, env)
+        launchers[abi] = launcher
     aar = stage / 'libbox.aar'
-    package_aar(baseline, aar, artifacts)
+    package_aar(stage / 'baseline.aar', aar, launchers)
     target = pathlib.Path(args.output).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(aar, target)
-    shutil.copyfile(stage / 'baseline-sources.jar', target.with_name(target.stem + '-sources.jar'))
+    with zipfile.ZipFile(target.with_name(target.stem + '-sources.jar'), 'w', zipfile.ZIP_DEFLATED) as jar:
+        kotlin = config['name'] + '.kt'
+        jar.write(stage / kotlin, android['java_package'].replace('.', '/') + '/' + kotlin)
     (work / 'build-info.json').write_text(json.dumps({'core': version, 'abis': args.arch,
-        'mobile': mobile, 'gomobile_work': str(generated),
-        'tags': tags, 'ldflags': ldflags, 'output': str(target)}, indent=2))
+        'sing-ffi': ffi,
+        'tags': tags, 'ldflags': config['build']['ldflags'].replace('${VERSION}', version[1:]),
+        'output': str(target)}, indent=2))
     print(f'Built {target}', flush=True)
 
 
