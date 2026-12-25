@@ -24,24 +24,27 @@ type socketQuery struct {
 	query C.struct_flow_owner_query
 }
 
-const udpQueriesPerFamily = 4
+const queriesPerFamily = 4
 
-var tcpQueries [2]socketQuery
-var udpQueries [2]struct {
+type socketQueries struct {
 	next  atomic.Uint32
-	slots [udpQueriesPerFamily]socketQuery
+	slots [queriesPerFamily]socketQuery
 }
 
+var tcpQueries, udpQueries [2]socketQueries
+
 func lockSocketQuery(udp bool, family int) *socketQuery {
-	if !udp {
-		query := &tcpQueries[family]
-		query.Lock()
-		return query
-	}
 	group := &udpQueries[family]
-	first := group.next.Add(1) % udpQueriesPerFamily
-	for offset := uint32(0); offset < udpQueriesPerFamily; offset++ {
-		query := &group.slots[(first+offset)%udpQueriesPerFamily]
+	if !udp {
+		group = &tcpQueries[family]
+		// Open additional TCP descriptors only when a lookup is in flight.
+		if group.slots[0].TryLock() {
+			return &group.slots[0]
+		}
+	}
+	first := group.next.Add(1) % queriesPerFamily
+	for offset := uint32(0); offset < queriesPerFamily; offset++ {
+		query := &group.slots[(first+offset)%queriesPerFamily]
 		if query.TryLock() {
 			return query
 		}
@@ -51,8 +54,7 @@ func lockSocketQuery(udp bool, family int) *socketQuery {
 	return query
 }
 
-// FindSocket queries the captured tuple, never the bridge's socket. Queries
-// share descriptors and buffers; attribution is only cached by the flow owner.
+// FindSocket shares diagnostic descriptors, never ownership across flows.
 func FindSocket(network string, source, destination netip.AddrPort) (uid, inode uint32, err error) {
 	udp, family := C.int(0), 0
 	if network == "udp" {

@@ -3,7 +3,11 @@
 
 package dnsevents
 
-import D "github.com/miekg/dns"
+import (
+	"sync"
+
+	D "github.com/miekg/dns"
+)
 
 const eventQueueCapacity = 64
 const historyCapacity = 1000
@@ -33,7 +37,7 @@ type eventQueue struct {
 	events   chan pendingEvent
 	reserved chan struct{}
 	done     chan struct{}
-	history  []Event
+	history  []*historyEntry
 	next     int
 }
 
@@ -42,7 +46,7 @@ func newEventQueue() *eventQueue {
 		events:   make(chan pendingEvent, eventQueueCapacity),
 		reserved: make(chan struct{}, eventQueueCapacity),
 		done:     make(chan struct{}),
-		history:  make([]Event, 0, historyCapacity),
+		history:  make([]*historyEntry, 0, historyCapacity),
 	}
 }
 
@@ -55,31 +59,54 @@ func (q *eventQueue) reserve() bool {
 	}
 }
 
-func (q *eventQueue) run(publish func(*eventQueue, Event)) {
+func (q *eventQueue) run(publish func(*eventQueue, pendingEvent)) {
 	for {
 		select {
 		case <-q.done:
 			return
 		case event := <-q.events:
-			publish(q, event.format())
+			event.Upstream = event.origin.upstream()
+			event.origin = Origin{}
+			publish(q, event)
 			<-q.reserved
 		}
 	}
 }
 
-func (q *eventQueue) remember(event Event) {
+// Snapshots outlive ring eviction. Each history entry owns just the answer
+// data it needs and shares one formatted result across concurrent subscribers.
+type historyEntry struct {
+	once        sync.Once
+	event       Event
+	wireAnswers []D.RR
+}
+
+func (q *eventQueue) remember(event pendingEvent) {
+	entry := &historyEntry{event: event.Event, wireAnswers: event.wireAnswers}
 	if len(q.history) < historyCapacity {
-		q.history = append(q.history, event)
+		q.history = append(q.history, entry)
 		return
 	}
-	q.history[q.next] = event
+	q.history[q.next] = entry
 	q.next = (q.next + 1) % historyCapacity
 }
 
-func (q *eventQueue) snapshot() []Event {
-	history := make([]Event, 0, len(q.history))
+func (q *eventQueue) snapshot() []*historyEntry {
+	history := make([]*historyEntry, 0, len(q.history))
 	history = append(history, q.history[q.next:]...)
 	return append(history, q.history[:q.next]...)
+}
+
+func formatHistory(history []*historyEntry) []Event {
+	events := make([]Event, len(history))
+	for i, entry := range history {
+		entry.once.Do(func() {
+			entry.event = pendingEvent{Event: entry.event, wireAnswers: entry.wireAnswers}.format()
+			entry.wireAnswers = nil
+		})
+		events[i] = entry.event
+	}
+	return events
 }
 
 func sendLatest(listener chan Event, event Event) {

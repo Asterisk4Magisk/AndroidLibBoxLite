@@ -647,18 +647,24 @@ def prepare_bridge_udp_nat(repo, staged, core):
         text = replace_once(text, f'\n\t"{unused}"', '')
     text = replace_once(text, '\n\tM "github.com/sagernet/sing/common/metadata"', '')
     text = text.replace('netip.AddrPort', 'AssociationKey')
-    text = replace_once(text, 'type Service struct {', 'type Service struct {\n\texpiryChanged func()')
+    text = replace_once(text, 'type Service struct {', 'type Service struct {\n\texpiryChanged func()\n\tqueueDrops atomic.Uint64\n\tqueuePeak atomic.Int64')
     text = replace_once(text, 'type PrepareFunc func(source M.Socksaddr, destination M.Socksaddr, userData any)',
                         'type PrepareFunc func(AssociationKey, netip.AddrPort)')
     begin = text.index('func (s *Service) NewPacket(')
     end = text.index('func (s *Service) Purge()', begin)
-    service.write_text(text[:begin] + text[end:], encoding='utf-8')
+    text = text[:begin] + text[end:]
+    text = replace_once(text, 'if s.queueBytes.Add(int64(size)) > serviceQueueBytes {',
+                        'used := s.queueBytes.Add(int64(size))\n\tif used > serviceQueueBytes {')
+    text = replace_once(text, '\treturn true\n}', '\ts.observeQueue(used)\n\treturn true\n}')
+    service.write_text(text, encoding='utf-8')
 
     conn = package / 'conn.go'
     text = conn.read_text(encoding='utf-8')
     begin = text.index('func (c *natConn) newPacket(')
     end = text.index('func (c *natConn) enqueue(', begin)
     text = text[:begin] + text[end:]
+    text = replace_once(text, '!c.service.reserveQueue(size) {',
+                        '!c.service.reserveQueue(size) {\n\t\tif !c.queueClosed {\n\t\t\tc.service.queueDrops.Add(1)\n\t\t}')
     text = replace_once(text, 'service         *Service', 'service         *Service\n\tkey             AssociationKey')
     text = replace_once(text, 'w.conn.service.cache.GetAndRefresh(w.conn.localAddr.AddrPort())', 'w.conn.refresh()')
     text = replace_once(text, 'c.service.cache.GetAndRefresh(c.localAddr.AddrPort())', 'c.refresh()')
@@ -712,6 +718,16 @@ def prepare_bridge_udp_nat(repo, staged, core):
 
 
 def patch_udp_io(staged):
+    # Match the listener's byte budget for full-size UDP bridge replies.
+    batch = staged / 'common/bufio/packet_batch_mmsg.go'
+    text = batch.read_text(encoding='utf-8')
+    text = replace_once(text, '\tw.options = options', """	if options.MTU >= 65535 {
+		limit := DefaultPacketReadBatchSize * buf.UDPBufferSize / options.MTU
+		options.BatchSize = min(options.BatchSize, max(1, limit))
+	}
+	w.options = options""")
+    batch.write_text(text, encoding='utf-8')
+
     sockaddr = staged / 'common/metadata/addr_linux.go'
     text = sockaddr.read_text(encoding='utf-8')
     text = replace_once(text, '"encoding/binary"', '"encoding/binary"\n\t"net"\n\t"strconv"')

@@ -99,3 +99,15 @@ func (c *natConn) refresh() {
 func (s *Service) SetExpiryChanged(notify func()) { s.expiryChanged = notify }
 
 func (s *Service) NextExpiration() time.Time { return s.cache.NextExpiration() }
+
+func (s *Service) observeQueue(used int64) {
+	for peak := s.queuePeak.Load(); used > peak; peak = s.queuePeak.Load() {
+		if s.queuePeak.CompareAndSwap(peak, used) {
+			break
+		}
+	}
+}
+
+func (s *Service) QueueStats() (peakBytes int64, drops uint64) {
+	return s.queuePeak.Load(), s.queueDrops.Load()
+}

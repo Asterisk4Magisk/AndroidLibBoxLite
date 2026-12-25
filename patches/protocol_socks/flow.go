@@ -7,6 +7,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -18,6 +19,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
+	sBufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -74,6 +76,9 @@ func (i *flowInbound) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 	scope.Add(func() error {
 		err := i.listener.Close()
 		i.listener.WaitUDPInput()
+		if peak, drops := i.nat.QueueStats(); drops != 0 {
+			i.logger.Warn("UDP bridge queue drops=", drops, " peak bytes=", peak)
+		}
 		i.nat.Purge()
 		return err
 	})
@@ -224,15 +229,50 @@ func (w *flowPacketWriter) FrontHeadroom() int { return flowmeta.MaxHeader }
 func (w *flowPacketWriter) WriterMTU() int { return maxUDPDatagram }
 
 func (w *flowPacketWriter) WritePacket(buffer *buf.Buffer, source M.Socksaddr) error {
+	packet, err := w.wrapPacket(buffer, source)
+	if packet == nil {
+		return err
+	}
+	return w.inbound.listener.PacketWriter().WritePacket(packet, w.relay)
+}
+
+func (w *flowPacketWriter) WritePacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr) error {
+	if len(buffers) != len(sources) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	// The batch writer takes ownership. Compact valid frames in place.
+	count := 0
+	for index, buffer := range buffers {
+		packet, err := w.wrapPacket(buffer, sources[index])
+		if err != nil {
+			buf.ReleaseMulti(buffers[:count])
+			buf.ReleaseMulti(buffers[index+1:])
+			return err
+		}
+		if packet != nil {
+			buffers[count], sources[count] = packet, w.relay
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	writer := sBufio.NewPacketBatchWriter(w.inbound.listener.PacketWriter())
+	return writer.WritePacketBatch(buffers[:count], sources[:count])
+}
+
+// wrapPacket consumes buffer, releasing rejected datagrams immediately.
+func (w *flowPacketWriter) wrapPacket(buffer *buf.Buffer, source M.Socksaddr) (*buf.Buffer, error) {
 	if !source.IsIP() || source.Addr.Unmap().Is6() != w.header.Source.Addr().Unmap().Is6() {
 		buffer.Release()
-		return nil
+		return nil, nil
 	}
 	var header [flowmeta.MaxHeader]byte
 	n, err := w.header.Reverse(source.AddrPort()).MarshalTo(header[:], w.inbound.token)
 	if err != nil {
 		buffer.Release()
-		return err
+		return nil, err
 	}
 	// The outer UDP datagram includes the flow header and uses the relay's IP family.
 	maxFrame := 65527 // IPv6 payload length minus the UDP header.
@@ -241,16 +281,15 @@ func (w *flowPacketWriter) WritePacket(buffer *buf.Buffer, source M.Socksaddr) e
 	}
 	if n+buffer.Len() > maxFrame {
 		buffer.Release()
-		return nil
+		return nil, nil
 	}
-	writer := w.inbound.listener.PacketWriter()
 	if buffer.Start() >= n {
 		copy(buffer.ExtendHeader(n), header[:n])
-		return writer.WritePacket(buffer, w.relay)
+		return buffer, nil
 	}
 	output := buf.NewSize(n + buffer.Len())
 	_, _ = output.Write(header[:n])
 	_, _ = output.Write(buffer.Bytes())
 	buffer.Release()
-	return writer.WritePacket(output, w.relay)
+	return output, nil
 }

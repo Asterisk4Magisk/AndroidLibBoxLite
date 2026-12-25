@@ -50,7 +50,7 @@ type pendingEvent struct {
 }
 
 func (e pendingEvent) format() Event {
-	if e.Rcode != nil {
+	if e.Rcode != nil && e.Answers == nil {
 		answers := make([]Answer, 0, len(e.wireAnswers))
 		for _, record := range e.wireAnswers {
 			header := record.Header()
@@ -59,7 +59,6 @@ func (e pendingEvent) format() Event {
 		}
 		e.Answers = &answers
 	}
-	e.Upstream = e.origin.upstream()
 	if e.UID != nil {
 		e.UIDSource = "socket"
 	}
@@ -130,9 +129,9 @@ func (f *Feed) StartCollection() {
 
 func (f *Feed) Subscribe() ([]Event, <-chan Event, func(), bool) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	queue := f.queue.Load()
 	if queue == nil {
+		f.mu.Unlock()
 		return nil, nil, nil, false
 	}
 	reader := make(chan Event, eventQueueCapacity)
@@ -140,7 +139,9 @@ func (f *Feed) Subscribe() ([]Event, <-chan Event, func(), bool) {
 		f.readers = make(map[chan Event]struct{})
 	}
 	f.readers[reader] = struct{}{}
-	return queue.snapshot(), reader, func() {
+	history := queue.snapshot()
+	f.mu.Unlock()
+	return formatHistory(history), reader, func() {
 		f.mu.Lock()
 		delete(f.readers, reader)
 		f.mu.Unlock()
@@ -165,8 +166,15 @@ func (f *Feed) stopQueue() {
 	}
 }
 
-func (f *Feed) publish(queue *eventQueue, event Event) {
+func (f *Feed) publish(queue *eventQueue, event pendingEvent) {
 	f.mu.Lock()
+	if len(f.readers) != 0 {
+		// Commit the sequence number and ring slot only after formatting.
+		// A subscriber joining in between will receive the live event.
+		f.mu.Unlock()
+		event = pendingEvent{Event: event.format()}
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	if f.queue.Load() != queue {
 		return
@@ -175,7 +183,7 @@ func (f *Feed) publish(queue *eventQueue, event Event) {
 	event.Seq = f.seq
 	queue.remember(event)
 	for reader := range f.readers {
-		sendLatest(reader, event)
+		sendLatest(reader, event.Event)
 	}
 }
 
