@@ -75,9 +75,14 @@ func DNSEventOrigin(transport adapter.DNSTransport) dnsevents.Origin {
 		origin.Scheme = kind
 	case C.DNSTypeHTTP3:
 		origin.Scheme = "https"
+	default:
+		return origin
 	}
-	if described, ok := transport.(interface{ DNSEventDirect() bool }); ok && described.DNSEventDirect() {
-		origin.Route = "direct"
+	// Remote transports expose their configured detour through References.
+	if referrer, ok := transport.(adapter.Referrer); ok {
+		if outbounds, _ := referrer.References(); len(outbounds) == 0 {
+			origin.Route = "direct"
+		}
 	}
 	return origin
 }

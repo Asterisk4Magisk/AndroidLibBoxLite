@@ -229,20 +229,6 @@ def dns_event_patches():
            '\t\t\t\tt.logger.DebugContext(ctx, "fastest response from ", r.tag)\n'
            '\t\t\t\tif observation := dnsevents.Attempt(ctx); observation != nil {\n'
            '\t\t\t\t\tobservation.Record(r.response, dns.DNSEventOrigin(r.transport))\n\t\t\t\t}')
-    base = 'dns/transport_adapter.go'
-    yield (base, '\ttransportType string\n\ttransportTag  string\n\tdependencies  []string\n\treferences    []string',
-           '\ttransportType  string\n\ttransportTag   string\n\tdependencies   []string\n\treferences     []string\n\tdnsEventDirect bool')
-    yield base, 'func (a *TransportAdapter) Type() string {', (
-        'func (a *TransportAdapter) DNSEventDirect() bool { return a.dnsEventDirect }\n\n'
-        'func (a *TransportAdapter) Type() string {')
-    anchor = ('\t\ttransportType: transportType,\n\t\ttransportTag:  transportTag,\n'
-              '\t\tdependencies:  dependencies,\n\t\treferences:    references,\n'
-              '\t}\n}\n\nfunc (a *TransportAdapter) DNSEventDirect')
-    yield base, anchor, (
-        '\t\ttransportType:  transportType,\n\t\ttransportTag:   transportTag,\n'
-        '\t\tdependencies:   dependencies,\n\t\treferences:     references,\n'
-        '\t\tdnsEventDirect: remoteOptions.Detour == "",\n'
-        '\t}\n}\n\nfunc (a *TransportAdapter) DNSEventDirect')
 
     # Only DNS transports request egress tracing. Reuse each group's actual
     # connection selection and interrupt lifecycle for those dials.
@@ -349,10 +335,10 @@ func TruncateDNSMessageWithEvent(request *dns.Msg, response *dns.Msg, frontHeadr
            '\t\trouter.ExchangeAsync(adapter.WithContext(ctx, &metadataInQuery),')
     yield (handle, '\t\t\t\tconn.Close()\n\t\t\t\treturn',
            '\t\t\t\tobservation.Finish(nil, nil, err)\n\t\t\t\tconn.Close()\n\t\t\t\treturn')
-    yield (handle, 'go writeStreamResponse(conn, &writeAccess, response)',
-           'go writeStreamResponse(conn, &writeAccess, response, observation)')
-    yield (handle, 'func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.Msg) {',
-           'func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.Msg, observation *dnsevents.Observation) {')
+    yield (handle, 'go writeStreamResponse(conn, &writeAccess, response, tcpKeepalive)',
+           'go writeStreamResponse(conn, &writeAccess, response, tcpKeepalive, observation)')
+    yield (handle, 'func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.Msg, tcpKeepalive bool) {',
+           'func writeStreamResponse(conn net.Conn, writeAccess *sync.Mutex, response *mDNS.Msg, tcpKeepalive bool, observation *dnsevents.Observation) {')
     yield (handle, '\tif err != nil {\n\t\treturn\n\t}\n\tcommon.Must1(responseBuffer.Write(rawMessage))',
            '\tif err != nil {\n\t\tobservation.Finish(response, nil, err)\n\t\treturn\n\t}\n'
            '\tobservation.Finish(response, compressedResponse, nil)\n\tcommon.Must1(responseBuffer.Write(rawMessage))')
