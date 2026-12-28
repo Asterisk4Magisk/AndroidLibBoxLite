@@ -40,6 +40,14 @@ The launcher resolves its sibling through `/proc/self/exe`. It does not need cop
 
 CLI and JNI share the native file, not a running process. The launcher imports the native environment and restores standard output/error before running the upstream command. `GOGC`, `GOMEMLIMIT`, and `GOMAXPROCS` are restored explicitly for the shared Go runtime. Custom standalone CLI support remains the consuming application's responsibility.
 
+For supervised ROOT `run`, `ASTERISK_POWER_FD` can identify an inherited private stream.
+Byte `1` skips periodic URL test, load-balancing and provider health checks and defers
+scheduled provider and rule-set refreshes. Byte `0` or a disconnected stream restores
+normal scheduling. Missed probes are skipped. A pending automatic refresh can
+still run after a manual refresh during sleep.
+Startup, manual actions, failure recovery, proxy traffic and protocol timers remain
+available. JNI and standalone runs without the descriptor use normal scheduling.
+
 ## Local Command API
 
 The Command API also provides `daemon.DnsEventsService`. Android callers

@@ -55,6 +55,45 @@ def local_extension_patches():
     )
 
 
+def power_hint_patches():
+    # Only gate periodic work. Startup, manual checks and failure recovery
+    # share the underlying operations and must stay callable while idle.
+    groups = ('protocol/group/urltest.go', 'protocol/group/loadbalance.go')
+    provider = 'adapter/provider/adapter.go'
+    remote = 'provider/remote/remote.go'
+    rules = 'route/rule/rule_set_updater.go'
+    for path in (*groups, provider, remote, rules):
+        anchor = '"github.com/sagernet/sing-box/adapter"'
+        yield path, anchor, anchor + f'\n\t"{ENVIRONMENT}/powerhint"'
+
+    for path in groups:
+        yield (path, '\tfor {\n\t\tselect {\n\t\tcase <-closeChan:\n\t\t\treturn\n\t\tcase <-ticker.C:\n\t\t}',
+               '\tfor powerhint.NextCheck(ticker.C, closeChan) {')
+    yield (provider, '''\tfor {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.ticker.C:
+			a.healthcheck(a.ctx)
+		}
+	}''', '''\tfor powerhint.NextCheck(a.ticker.C, a.ctx.Done()) {
+		a.healthcheck(a.ctx)
+	}''')
+
+    # Only the automatic provider loop uses updateOnce, including expired caches.
+    head = 'func (s *ProviderRemote) updateOnce() {'
+    yield remote, head, head + '\n\tif !powerhint.Wait(s.ctx) {\n\t\treturn\n\t}'
+
+    # Check each due rule set. After a wait, use the current time for the next deadline.
+    yield (rules, '\t\t\truleSet.update()', '''\t\t\tif powerhint.Deferred() {
+				if !powerhint.Wait(u.ctx) {
+					return
+				}
+				now = time.Now()
+			}
+			ruleSet.update()''')
+
+
 def proxy_ip_patches():
     urltest = 'protocol/group/urltest.go'
     balance = 'protocol/group/loadbalance.go'
@@ -408,6 +447,7 @@ PATCHES = (
         '\tfor _, user := range options.Users {\n\t\tif user.Username == "__asterisk_flow_v1" {\n\t\t\treturn newFlowInbound(ctx, router, logger, tag, options, user.Password)\n\t\t}\n\t}\n',
     ),
     *local_extension_patches(),
+    *power_hint_patches(),
     *proxy_ip_patches(),
     *url_test_patches(),
     *dns_event_patches(),
@@ -434,14 +474,14 @@ PATCHES = (
         '\t\treturn config\n'
         '\t}\n',
     ),
-    # Start the observer and the plugins only for a running service, after the
-    # run loop's signal handler exists so helper or plugin loss always shuts
-    # down gracefully.
+    # Adopt the power stream before launching DNS and plugin children.
+    # Start services after the run loop installs its signal handler.
     (
         'cmd/sing-box/cmd_run.go',
         '\t"github.com/sagernet/sing-box/adapter"\n',
         '\t"github.com/sagernet/sing-box/adapter"\n'
         '\tandroidpluginpool "github.com/sagernet/sing-box/common/androidcli/pluginpool"\n'
+        '\t"github.com/sagernet/sing-box/common/androidcli/powerhint"\n'
         '\tandroidsystemdns "github.com/sagernet/sing-box/common/androidcli/systemdns"\n',
     ),
     (
@@ -451,6 +491,7 @@ PATCHES = (
         '\tfor {\n',
         '\tsignal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)\n'
         '\tdefer signal.Stop(osSignals)\n'
+        '\tdefer powerhint.Start()()\n'
         '\tdefer androidsystemdns.StartService(".")()\n'
         '\tdefer androidpluginpool.StartService(configPaths)()\n'
         '\tfor {\n',
@@ -578,6 +619,7 @@ def prepare_sources(repo, core):
     shutil.copytree(repo / 'native/pluginpool', environment / 'pluginpool',
                     ignore=shutil.ignore_patterns('*_test.go'))
     shutil.copytree(repo / 'native/proxyip', environment / 'proxyip')
+    shutil.copytree(repo / 'native/powerhint', environment / 'powerhint')
     shutil.copytree(repo / 'native/dnsevents', environment / 'dnsevents')
     inject_patches(repo, core)
     patch_sources(core)
