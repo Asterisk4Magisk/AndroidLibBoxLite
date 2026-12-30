@@ -56,9 +56,10 @@ def pinned_text(text):
 
 
 def plan_update(current, latest, published):
-    if version(latest) < version(current):
+    current_version, latest_version = version(current), version(latest)
+    if latest_version < current_version:
         return dict(update=False, build=False, tag='')
-    update = version(latest) > version(current)
+    update = latest_version > current_version
     if update and published:
         raise ValueError('Latest release is published but go.mod is older; reconcile manually')
     return dict(update=update, build=not published, tag=latest if not published else '')
@@ -114,6 +115,11 @@ def main():
         local_go = re.search(r'(?m)^go (\S+)', (repo / 'go.mod').read_text()).group(1)
         if tuple(map(int, upstream_go.split('.'))) > tuple(map(int, local_go.split('.'))):
             subprocess.run(['go', 'mod', 'edit', '-go=' + upstream_go], cwd=repo, check=True)
+        # go mod download adds the new checksums but keeps the previous pin.
+        sums = repo / 'go.sum'
+        previous = (f'{FORK} {current} ', f'{FORK} {current}/go.mod ')
+        lines = sums.read_text().splitlines(keepends=True)
+        sums.write_text(''.join(line for line in lines if not line.startswith(previous)), newline='\n')
     if args.output:
         with open(args.output, 'a', encoding='utf-8') as output:
             for key, value in plan.items():

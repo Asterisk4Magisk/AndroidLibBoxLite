@@ -20,7 +20,6 @@ INJECTED_FILES = (
     ('patches/daemon/local_extensions.go', 'daemon/local_extensions.go'),
     ('patches/daemon/proxy_ip_probe.go', 'daemon/proxy_ip_probe.go'),
     ('patches/daemon/dns_events.go', 'daemon/dns_events.go'),
-    ('patches/daemon/dns_events.proto', 'daemon/dns_events.proto'),
     ('patches/daemon/dns_events.pb.go', 'daemon/dns_events.pb.go'),
     ('patches/daemon/dns_events_grpc.pb.go', 'daemon/dns_events_grpc.pb.go'),
     ('patches/dns/events.go', 'dns/asterisk_dns_events.go'),
@@ -28,7 +27,6 @@ INJECTED_FILES = (
     ('patches/dns_transport/quic/events.go', 'dns/transport/quic/asterisk_dns_events.go'),
     ('patches/dialer/dns_egress.go', 'common/dialer/asterisk_dns_egress.go'),
     ('patches/experimental_libbox/dns_events.go', 'experimental/libbox/dns_events.go'),
-    ('patches/daemon/proxy_ip_probe.proto', 'daemon/proxy_ip_probe.proto'),
     ('patches/daemon/proxy_ip_probe.pb.go', 'daemon/proxy_ip_probe.pb.go'),
     ('patches/daemon/proxy_ip_probe_grpc.pb.go', 'daemon/proxy_ip_probe_grpc.pb.go'),
     ('patches/experimental_libbox/proxy_ip_probe.go', 'experimental/libbox/proxy_ip_probe.go'),
@@ -402,14 +400,13 @@ def patch_dns_packet_handlers(core):
     start = text.index('func NewDNSPacketConnection(')
     split = text.index('func newDNSPacketConnection(', start)
     head = text[:start]
-    anchor = 'func(response *mDNS.Msg, err error) {\n\t\t\t\tif err != nil {\n\t\t\t\t\tcancel(err)'
+    anchor = 'func(response *mDNS.Msg, err error) {\n\t\t\t\tif err != nil {'
     for section in (text[start:split], text[split:]):
         section = replace_once(section, '\t\t\tmetadataInQuery := metadata\n\t\t\trouter.ExchangeAsync(',
                                '\t\t\tmetadataInQuery := metadata\n'
                                '\t\t\tctx, observation := dns.BeginClientDNSEvent(ctx, router, &message, &metadataInQuery)\n'
                                '\t\t\trouter.ExchangeAsync(')
-        section = replace_once(section, anchor, anchor.replace('\t\t\t\t\tcancel(err)',
-                               '\t\t\t\t\tobservation.Finish(nil, nil, err)\n\t\t\t\t\tcancel(err)'))
+        section = replace_once(section, anchor, anchor + '\n\t\t\t\t\tobservation.Finish(nil, nil, err)')
         head += replace_once(section, 'dns.TruncateDNSMessage(&message, response, frontHeadroom, rearHeadroom)',
                              'dns.TruncateDNSMessageWithEvent(&message, response, frontHeadroom, rearHeadroom, observation)')
     file.write_text(head, encoding='utf-8')
@@ -555,21 +552,6 @@ func (l *Listener) loopUDPIn() {
     text = replace_once(text, 'l.loopUDPInBatch(batchHandler, readWaiter)', 'l.loopUDPInBatch(batchHandler, readWaiter, packetSize)')
     text = replace_once(text, '\tif !l.threadUnsafePacketWriter {\n\t\tbuffer = buf.NewPacket()',
                         '\tif !l.threadUnsafePacketWriter {\n\t\tbuffer = buf.NewSize(packetSize)')
-    text = replace_once(text, '''	} else {
-		for {
-			if l.threadUnsafePacketWriter {
-				buffer = buf.NewPacket()
-			} else {
-				buffer.Reset()
-			}
-			n, addr, err := l.udpConn.ReadFromUDPAddrPort''', '''	} else {
-		for {
-			if l.threadUnsafePacketWriter {
-				buffer = buf.NewSize(packetSize)
-			} else {
-				buffer.Reset()
-			}
-			n, addr, err := l.udpConn.ReadFromUDPAddrPort''')
     text = replace_once(text, '''func (l *Listener) loopUDPInBatch(handler adapter.PacketBatchHandler, readWaiter N.PacketBatchReadWaiter) {
 	readWaitOptions := N.ReadWaitOptions{
 		BatchSize: sBufio.DefaultPacketReadBatchSize,
@@ -612,7 +594,8 @@ def prepare_sources(repo, core):
     if environment.exists():
         raise ValueError(f'Upstream now owns {environment}')
     shutil.copytree(repo / 'environment', environment)
-    shutil.copytree(repo / 'native/flowmeta', environment / 'flowmeta')
+    shutil.copytree(repo / 'native/flowmeta', environment / 'flowmeta',
+                    ignore=shutil.ignore_patterns('*_test.go'))
     # build_shared.py generates this package's embedded helper dex.
     shutil.copytree(repo / 'native/systemdns', environment / 'systemdns',
                     ignore=shutil.ignore_patterns('*_test.go', 'java'))

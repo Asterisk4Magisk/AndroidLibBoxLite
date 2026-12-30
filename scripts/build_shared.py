@@ -22,13 +22,6 @@ ARCHES = {
 }
 
 
-def copy_writable(source, target):
-    target = pathlib.Path(target)
-    if target.exists():
-        target.chmod(stat.S_IREAD | stat.S_IWRITE)
-    return shutil.copyfile(source, target)
-
-
 def writable_directories(root):
     # copytree preserves the Unix module cache's read-only directory modes.
     for directory, _, _ in os.walk(root, followlinks=False):
@@ -56,10 +49,9 @@ def run(command, cwd, env, log=None):
         with pathlib.Path(log).open('w', encoding='utf-8') as output:
             result = subprocess.run(list(map(str, command)), cwd=cwd, env=env,
                                     stdout=output, stderr=subprocess.STDOUT)
-        output = pathlib.Path(log).read_text(encoding='utf-8', errors='replace')
         if result.returncode:
-            raise RuntimeError(output)
-        return output.strip()
+            raise RuntimeError(pathlib.Path(log).read_text(encoding='utf-8', errors='replace'))
+        return
     result = subprocess.run(list(map(str, command)), cwd=cwd, env=env, text=True, errors='replace',
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode:
@@ -85,28 +77,31 @@ def package_aar(baseline, target, launchers):
 
 
 def prepare_ffi(source, env):
-    # The Android builder compiles the generated Kotlin in a temporary
-    # directory. Retain the exact compiler input for libbox-sources.jar.
+    # A single AAR and sources jar require identical Kotlin bindings across ABIs.
     module = 'github.com/sagernet/sing-ffi'
     info = json.loads(run(['go', 'mod', 'download', '-json', module], source, env))
     staged = source.parent / 'sing-ffi'
-    shutil.copytree(info['Dir'], staged, copy_function=copy_writable)
+    shutil.copytree(info['Dir'], staged, copy_function=shutil.copyfile)
     builder = staged / 'internal/android/build.go'
     text = replace_once(builder.read_text(encoding='utf-8'),
-        'source := filepath.Join(work, name+".kt")',
-        'source := filepath.Join(filepath.Dir(artifact), name+".kt")')
+        'source := filepath.Join(dir, name+".kt")',
+        '''if c.split {
+				return E.New("Kotlin bindings differ across Android ABIs")
+			}
+			source := filepath.Join(filepath.Dir(c.job.Platform.Output), name+".kt")''')
     if os.name == 'nt':
         # kotlinc.bat splits unquoted arguments at '=' (both -J-XX and -Xjdk-release).
         # Call the same compiler directly with the upstream compiler arguments.
+        text = replace_once(text, ', "-J-XX:ActiveProcessorCount=" + procs', '')
         text = replace_once(text,
-            'compile := exec.CommandContext(ctx, "kotlinc", append(args, "-J-XX:ActiveProcessorCount="+procs, source)...)',
+            'compile := exec.CommandContext(ctx, "kotlinc", append(args, source)...)',
             '''jar, err := jvm.CoroutinesJar()
-		if err != nil {
-			return err
-		}
-		compiler := filepath.Join(filepath.Dir(jar), "kotlin-compiler.jar")
-		flags := []string{"-XX:ActiveProcessorCount="+procs, "-cp", compiler, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"}
-		compile := exec.CommandContext(ctx, "java", append(append(flags, args...), source)...)''')
+			if err != nil {
+				return err
+			}
+			compiler := filepath.Join(filepath.Dir(jar), "kotlin-compiler.jar")
+			flags := []string{"-XX:ActiveProcessorCount="+procs, "-cp", compiler, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"}
+			compile := exec.CommandContext(ctx, "java", append(append(flags, args...), source)...)''')
     builder.write_text(text, encoding='utf-8')
     run(['go', 'mod', 'edit', f'-replace={module}={staged}'], source, env)
     return info['Version']
@@ -157,7 +152,7 @@ def build(args, work):
         raise ValueError('Downloaded module does not match the pinned fork')
     stage = reset_staging(work)
     source = stage / 'sing-box'
-    shutil.copytree(module['Dir'], source, copy_function=copy_writable)
+    shutil.copytree(module['Dir'], source, copy_function=shutil.copyfile)
     writable_directories(source)
     # JNI and CLI share the explicitly maintained local feature set.
     tags = (repo / 'build_tags.txt').read_text().strip()

@@ -23,9 +23,9 @@ python3 scripts/build_shared.py --arch arm64 --work-dir work --output libbox.aar
 
 On Windows, use `python` instead of `python3`. Build tags are maintained locally in `build_tags.txt`. Core updates do not change this list. sing-ffi uses the linker flags in the pinned upstream `experimental/libbox/ffi.json` with `VERSION` set to the core version. JNI and CLI use the same tag set. The minimum Android API is 26. Sources are copied to a temporary workspace, preserving upstream dependency replacements. The checkout and Go module cache are not patched. No Gradle project is needed.
 
-Tailscale remains enabled with the same 11 `ts_omit_*` tags as the previous libbox build. These exclusions now apply to both JNI and CLI, including Tailscale SSH, Taildrop, and Drive. They do not disable the separate SSH outbound.
+Both JNI and CLI include QUIC, DHCP DNS, WireGuard, uTLS, Tailscale, OpenVPN, OpenConnect, Naive outbound, and eBPF. The 11 `ts_omit_*` tags exclude features such as Tailscale SSH, Taildrop, and Drive. The separate SSH outbound remains available.
 
-The 22 build tags retain QUIC, DHCP DNS, WireGuard, uTLS, Tailscale, OpenVPN, OpenConnect, Naive outbound, and eBPF, together with `badlinkname`, `tfogo_checklinkname0`, and the 11 Tailscale exclusions. The build omits `with_gvisor`, ACME, Clash HTTP API, CCM, OCM, Cloudflare Tunnel, USB/IP, IKEv2 (`with_ikev2`) and SSTP (`with_sstp`). The upstream Command API and API service remain available. No deprecated TUN stack parameter is introduced. Custom configurations requiring omitted components are unsupported.
+The build omits gVisor, ACME, Clash HTTP API, CCM, OCM, Cloudflare Tunnel, USB/IP, IKEv2, SSTP, and NetBird (`with_netbird`). The upstream Command API and API service remain available.
 
 ## CLI
 
@@ -100,8 +100,6 @@ Upstream changes are limited to `closePlugins` calls in `CommandServer.Close`/`C
 - `tidy.yml` checks upstream daily and on demand. It selects the highest semantic version with the `-reF1nd` suffix, including stable and preview tags. Alpha/beta/RC ordering is semantic; stable wins over previews of the same version. Synced original sing-box tags are excluded.
 - An update commits the module pins, creates a matching tag, and explicitly dispatches `main.yml` at that tag. Unpublished tags are retried; versions never move backwards.
 - `main.yml` builds all four ABIs on pushes, pull requests, and manual runs. Without `release_tag` it uploads workflow artifacts. With a matching tag (optionally suffixed `-android.N`), it creates/verifies the tag after a successful build and publishes the AAR and sources. Already published assets are preserved.
-
-To publish this rewrite against an already released core tag, use a new tag such as `v1.15.0-alpha.6-reF1nd-android.1` rather than replacing existing release assets.
 
 ## Credits and license
 

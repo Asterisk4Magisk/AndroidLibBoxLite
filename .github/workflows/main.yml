@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional release tag (e.g. v1.15.0-alpha.6-reF1nd or v1.15.0-alpha.6-reF1nd-android.1)
+        description: Release tag matching the pinned core with an optional -android.N suffix
         required: false
         type: string
   pull_request:
