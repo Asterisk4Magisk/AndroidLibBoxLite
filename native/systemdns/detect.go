@@ -2,6 +2,7 @@ package systemdns
 
 import (
 	"reflect"
+	"strconv"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -11,25 +12,33 @@ import (
 // local (system) DNS transport. The ROOT observer is only needed then: it
 // supplies the Android network's DNS servers to that transport.
 //
-// When dns.servers is empty or dns.final is empty, sing-box creates an implicit
-// local transport as the default resolver, so those configurations need it too.
-// A declared local server that nothing references is never queried, so it does
-// not count on its own.
+// Without configured servers the default is an implicit local transport.
+// Otherwise an empty dns.final selects the first server. Only follow groups
+// and resolver dependencies from referenced servers, not unused declarations.
 func UsesLocalDNS(options option.Options) bool {
 	if options.DNS == nil || len(options.DNS.Servers) == 0 {
 		return true
 	}
-	if options.DNS.Final == "" {
+	final := options.DNS.Final
+	serverByTag := make(map[string]option.DNSServerOptions, len(options.DNS.Servers))
+	for i, server := range options.DNS.Servers {
+		tag := server.Tag
+		if tag == "" {
+			tag = strconv.Itoa(i) // Match the tag assigned by box.New.
+		}
+		if i == 0 && final == "" {
+			final = tag
+		}
+		serverByTag[tag] = server
+	}
+	seen := make(map[string]bool, len(serverByTag))
+	usesServer := func(tag string) bool {
+		return serverUsesLocalDNS(serverByTag, tag, seen)
+	}
+	if usesServer(final) {
 		return true
 	}
-	serverByTag := make(map[string]option.DNSServerOptions, len(options.DNS.Servers))
-	for _, server := range options.DNS.Servers {
-		serverByTag[server.Tag] = server
-	}
-	usesServer := func(tag string) bool {
-		return serverUsesLocalDNS(serverByTag, tag, make(map[string]bool))
-	}
-	if usesServer(options.DNS.Final) {
+	if ntp := options.NTP; ntp != nil && ntp.Enabled && ntp.DomainResolver != nil && usesServer(ntp.DomainResolver.Server) {
 		return true
 	}
 	if options.Route != nil {
@@ -38,6 +47,11 @@ func UsesLocalDNS(options option.Options) bool {
 		}
 		for _, rule := range options.Route.Rules {
 			if routeRuleUsesServer(rule, usesServer) {
+				return true
+			}
+		}
+		for _, set := range options.Route.RuleSet {
+			if set.Type == C.RuleSetTypeRemote && optionsReferenceResolver(set.RemoteOptions.HTTPClient, usesServer) {
 				return true
 			}
 		}
@@ -87,20 +101,27 @@ func serverUsesLocalDNS(serverByTag map[string]option.DNSServerOptions, tag stri
 	seen[tag] = true
 	server, declared := serverByTag[tag]
 	if !declared {
-		// The implicit default transport is registered under the "local" tag.
-		return tag == C.DNSTypeLocal
+		return false
 	}
 	if server.Type == C.DNSTypeLocal {
 		return true
 	}
 	var groupServers []string
-	switch group := server.Options.(type) {
+	switch options := server.Options.(type) {
 	case option.GroupDNSServerOptions:
-		groupServers = group.Servers
+		groupServers = options.Servers
 	case *option.GroupDNSServerOptions:
-		groupServers = group.Servers
-	case nil:
-		return false
+		if options != nil {
+			groupServers = options.Servers
+		}
+	case option.DialerOptionsWrapper:
+		// The remote DNS transports embed a dialer at different depths. Its
+		// resolver is the transport dependency, even through another group.
+		if value := reflect.ValueOf(options); value.Kind() == reflect.Pointer && value.IsNil() {
+			return false
+		}
+		resolver := options.TakeDialerOptions().DomainResolver
+		return resolver != nil && serverUsesLocalDNS(serverByTag, resolver.Server, seen)
 	}
 	for _, child := range groupServers {
 		if serverUsesLocalDNS(serverByTag, child, seen) {
@@ -146,19 +167,15 @@ func routeRuleUsesServer(rule option.Rule, usesServer func(string) bool) bool {
 	}
 }
 
-var domainResolveOptionsType = reflect.TypeOf(option.DomainResolveOptions{})
-
-// optionsReferenceResolver looks for a domain_resolver-style field in an
-// option tree (outbound, endpoint, inbound, HTTP client, provider, service).
+// Option trees can contain several independent dialers, inline HTTP clients
+// and even provider-supplied outbounds. A top-level dialer isn't the whole tree.
 func optionsReferenceResolver(options any, usesServer func(string) bool) bool {
-	if options == nil {
-		return false
-	}
 	return walkResolverOptions(reflect.ValueOf(options), 0, usesServer)
 }
 
 func walkResolverOptions(value reflect.Value, depth int, usesServer func(string) bool) bool {
-	if depth > 4 || !value.IsValid() {
+	// Bound recursion for programmatically constructed options, including cycles.
+	if depth > 16 || !value.IsValid() || !value.CanInterface() {
 		return false
 	}
 	switch value.Kind() {
@@ -168,17 +185,31 @@ func walkResolverOptions(value reflect.Value, depth int, usesServer func(string)
 		}
 		return walkResolverOptions(value.Elem(), depth+1, usesServer)
 	case reflect.Struct:
-		if value.Type() == domainResolveOptionsType {
-			server := value.FieldByName("Server")
-			return server.IsValid() && server.Kind() == reflect.String &&
-				usesServer(server.String())
+		if value.Type() == reflect.TypeFor[option.DomainResolveOptions]() {
+			return usesServer(value.Interface().(option.DomainResolveOptions).Server)
+		}
+		if value.Type() == reflect.TypeFor[option.DialerOptions]() {
+			resolver := value.Interface().(option.DialerOptions).DomainResolver
+			return resolver != nil && usesServer(resolver.Server)
 		}
 		for i := 0; i < value.NumField(); i++ {
-			if walkResolverOptions(value.Field(i), depth+1, usesServer) {
+			field := value.Field(i)
+			if field.Type() == reflect.TypeFor[*option.DomainResolveOptions]() && value.CanAddr() &&
+				value.Type().Field(i).Name == "InnerDomainResolver" {
+				// Some protocols only use their inner resolver in specific modes.
+				if inner, ok := value.Addr().Interface().(option.InnerDomainResolverOptionsWrapper); ok {
+					field = reflect.ValueOf(inner.TakeInnerDomainResolverOptions())
+				}
+			}
+			if walkResolverOptions(field, depth+1, usesServer) {
 				return true
 			}
 		}
 	case reflect.Slice, reflect.Array:
+		switch value.Type().Elem().Kind() {
+		case reflect.String, reflect.Uint8:
+			return false
+		}
 		for i := 0; i < value.Len(); i++ {
 			if walkResolverOptions(value.Index(i), depth+1, usesServer) {
 				return true
