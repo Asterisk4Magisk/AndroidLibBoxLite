@@ -489,7 +489,7 @@ PATCHES = (
         '\tsignal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)\n'
         '\tdefer signal.Stop(osSignals)\n'
         '\tdefer powerhint.Start()()\n'
-        '\tdefer androidsystemdns.StartService(".")()\n'
+        '\tdefer androidsystemdns.StartService(".", androidsystemdns.RequiresSystemDNS(options))()\n'
         '\tdefer androidpluginpool.StartService(configPaths)()\n'
         '\tfor {\n',
     ),

@@ -3,16 +3,13 @@
 package systemdns
 
 import (
-	"bufio"
 	_ "embed"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
-	"reflect"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -47,8 +44,16 @@ func update(servers []string) {
 
 // StartService is called by the run command after its signal handler exists,
 // so a helper failure always takes the graceful shutdown path.
-func StartService(home string) func() {
-	stop, err := Start(home)
+func StartService(home string, required bool) func() {
+	if !environment.ManagedSystemDNS() {
+		return func() {}
+	}
+	observer := &snapshotObserver{
+		launch:  func() (net.Conn, func(), error) { return launchHelper(home) },
+		publish: update,
+		failed:  failService,
+	}
+	stop, err := observer.start(required, 1500*time.Millisecond)
 	if err != nil {
 		_, _ = os.Stderr.WriteString(err.Error() + "\n")
 		os.Exit(70)
@@ -56,18 +61,25 @@ func StartService(home string) func() {
 	return stop
 }
 
-// Start is called only for a running CLI service, never JNI or CLI tool commands.
-func Start(home string) (func(), error) {
-	if !environment.ManagedSystemDNS() {
-		return func() {}, nil
-	}
+func failService(err error) {
+	_, _ = fmt.Fprintf(os.Stderr, "system DNS channel failed: %v\n", err)
+	// Shut down like an external SIGTERM so inbounds remove their routes and
+	// redirect rules; force the status if that stalls.
+	channelFailed.Store(true)
+	_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	time.AfterFunc(10*time.Second, func() { os.Exit(70) })
+}
+
+// The observer owns the returned connection. Close it before waiting for the
+// child so EOF on the inherited stdin also handles a normal service stop.
+func launchHelper(home string) (net.Conn, func(), error) {
 	path, err := ensureHelper(home, helperDex)
 	if err != nil {
-		return nil, fmt.Errorf("system DNS helper file: %w", err)
+		return nil, nil, fmt.Errorf("system DNS helper file: %w", err)
 	}
 	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("system DNS socketpair: %w", err)
+		return nil, nil, fmt.Errorf("system DNS socketpair: %w", err)
 	}
 	parent := os.NewFile(uintptr(pair[0]), "system-dns-parent")
 	child := os.NewFile(uintptr(pair[1]), "system-dns-child")
@@ -76,7 +88,7 @@ func Start(home string) (func(), error) {
 	connection, err := net.FileConn(parent)
 	_ = parent.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cmd := exec.Command("/system/bin/app_process", "-Djava.class.path="+path, "/",
 		"--nice-name=libbox-system-dns", "libbox.systemdns.SystemDnsHelper", "3")
@@ -102,63 +114,15 @@ func Start(home string) (func(), error) {
 	}()
 	if err = <-started; err != nil {
 		_ = connection.Close()
-		return nil, fmt.Errorf("start system DNS helper: %w", err)
+		return nil, nil, fmt.Errorf("start system DNS helper: %w", err)
 	}
-	_ = child.Close()
-	stopping := make(chan struct{})
-	var once sync.Once
-	stop := func() {
-		once.Do(func() {
-			close(stopping)
-			_ = connection.Close() // EOF on helper stdin also covers core crashes.
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				_ = cmd.Process.Kill()
-				<-done
-			}
-		})
-	}
-	_ = connection.SetReadDeadline(time.Now().Add(10 * time.Second))
-	reader := bufio.NewReaderSize(connection, MaxFrame)
-	read := func() ([]string, error) {
-		frame, err := reader.ReadSlice('\n')
-		if err != nil {
-			return nil, err
+	wait := func() {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
 		}
-		return decodeSnapshot(frame)
 	}
-	servers, err := read()
-	if err != nil {
-		stop()
-		return nil, fmt.Errorf("system DNS initial snapshot: %w", err)
-	}
-	update(servers)
-	_ = connection.SetReadDeadline(time.Time{})
-	go func() {
-		previous := servers
-		for {
-			next, err := read()
-			if err != nil {
-				select {
-				case <-stopping:
-					return
-				default:
-				}
-				update(nil)
-				_, _ = fmt.Fprintf(os.Stderr, "system DNS channel failed: %v\n", err)
-				// Shut down like an external SIGTERM so inbounds remove their
-				// routes and redirect rules; force the status if that stalls.
-				channelFailed.Store(true)
-				_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
-				time.AfterFunc(10*time.Second, func() { os.Exit(70) })
-				return
-			}
-			if !reflect.DeepEqual(previous, next) {
-				previous = next
-				update(next)
-			}
-		}
-	}()
-	return stop, nil
+	return connection, wait, nil
 }
